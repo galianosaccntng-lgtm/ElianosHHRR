@@ -1854,6 +1854,257 @@ app.post("/api/admin/sessions/:id/onboarding/link", async (req, res) => {
   return res.json({ success: true, onboarding: session.onboarding });
 });
 
+function getOnboardingReminderDocName(docType: string, isSpanish: boolean): string {
+  if (docType === 'photo_id') {
+    return isSpanish ? 'Identificación oficial con foto' : 'Government-issued photo ID';
+  }
+  if (docType === 'i9_document_1') {
+    return isSpanish
+      ? 'Documento para el Formulario I-9 (tú eliges cuál de la lista oficial)'
+      : 'Form I-9 document (you choose which one from the official list)';
+  }
+  if (docType === 'w4_form') {
+    return isSpanish ? 'Formulario W-4 firmado' : 'Signed Form W-4';
+  }
+  return docType.replace(/_/g, ' ');
+}
+
+app.post("/api/admin/sessions/:id/onboarding/remind", adminOnboardingLimiter, async (req, res) => {
+  const authHeader = req.headers["x-admin-passcode"] as string | undefined;
+  if (!verifyAdminAccess(authHeader, res)) return;
+
+  const { id } = req.params;
+
+  try {
+    let sessionData: any = null;
+    let preparedOnboarding: any = null;
+    let missingDocTypes: string[] = [];
+    let nothingMissing = false;
+
+    if (firestoreClient) {
+      const fsClient = firestoreClient;
+      const docRef = fsClient.collection("interviews").doc(id);
+      const txResult = await fsClient.runTransaction(async (tx) => {
+        const snap = await tx.get(docRef);
+        if (!snap.exists) {
+          const e: any = new Error("Session not found");
+          e.httpStatus = 404;
+          throw e;
+        }
+        const currentData = snap.data() || {};
+        if (currentData.deletedAt) {
+          const e: any = new Error("Session not found");
+          e.httpStatus = 404;
+          throw e;
+        }
+        const currentOnboarding = currentData.onboarding;
+        if (!currentOnboarding || !currentOnboarding.token) {
+          const e: any = new Error("Onboarding link has not been created yet");
+          e.httpStatus = 400;
+          throw e;
+        }
+        if (currentOnboarding.status === 'completed') {
+          const e: any = new Error("Onboarding is already completed");
+          e.httpStatus = 400;
+          throw e;
+        }
+
+        const tempHolder = { onboarding: { ...currentOnboarding } };
+        const nextOnboarding = ensureOnboardingInvite(tempHolder, true);
+        const docs = Array.isArray(nextOnboarding.documents) ? nextOnboarding.documents : [];
+        const reqTypes: string[] =
+          Array.isArray(nextOnboarding.requiredDocTypes) && nextOnboarding.requiredDocTypes.length > 0
+            ? nextOnboarding.requiredDocTypes
+            : [...REQUIRED_DOC_TYPES];
+        const missing = reqTypes.filter((rt) => !docs.some((d: any) => d.docType === rt));
+
+        if (missing.length === 0) {
+          return {
+            sessionData: currentData,
+            onboarding: currentOnboarding,
+            missingDocTypes: [] as string[],
+            nothingMissing: true,
+          };
+        }
+
+        tx.update(docRef, { onboarding: nextOnboarding });
+        return {
+          sessionData: currentData,
+          onboarding: nextOnboarding,
+          missingDocTypes: missing,
+          nothingMissing: false,
+        };
+      });
+
+      sessionData = txResult.sessionData;
+      preparedOnboarding = txResult.onboarding;
+      missingDocTypes = txResult.missingDocTypes;
+      nothingMissing = txResult.nothingMissing;
+    } else {
+      const session = await getSessionById(id);
+      if (!session || session.deletedAt) {
+        return res.status(404).json({ error: "Session not found" });
+      }
+      if (!session.onboarding || !session.onboarding.token) {
+        return res.status(400).json({ error: "Onboarding link has not been created yet" });
+      }
+      if (session.onboarding.status === 'completed') {
+        return res.status(400).json({ error: "Onboarding is already completed" });
+      }
+
+      const tempHolder = { onboarding: { ...session.onboarding } };
+      const nextOnboarding = ensureOnboardingInvite(tempHolder, true);
+      const docs = Array.isArray(nextOnboarding.documents) ? nextOnboarding.documents : [];
+      const reqTypes: string[] =
+        Array.isArray(nextOnboarding.requiredDocTypes) && nextOnboarding.requiredDocTypes.length > 0
+          ? nextOnboarding.requiredDocTypes
+          : [...REQUIRED_DOC_TYPES];
+      const missing = reqTypes.filter((rt) => !docs.some((d: any) => d.docType === rt));
+
+      if (missing.length === 0) {
+        return res.json({
+          success: true,
+          nothingMissing: true,
+          onboarding: session.onboarding,
+        });
+      }
+
+      session.onboarding = nextOnboarding;
+      await upsertSession(session);
+      sessionData = session;
+      preparedOnboarding = nextOnboarding;
+      missingDocTypes = missing;
+    }
+
+    if (nothingMissing) {
+      return res.json({
+        success: true,
+        nothingMissing: true,
+        onboarding: preparedOnboarding,
+      });
+    }
+
+    if (!isProductionService()) {
+      console.warn(
+        `[Onboarding] Reminder skipped: non-production service (K_SERVICE=${process.env.K_SERVICE || 'unset'})`
+      );
+      return res.json({
+        success: true,
+        missingDocTypes,
+        emailSent: false,
+        emailSkippedReason: "non_production",
+        smsSent: false,
+        smsSkippedReason: "non_production",
+        onboarding: preparedOnboarding,
+      });
+    }
+
+    const isSpanishSpeaker = isOnboardingSpanishSpeaker(sessionData);
+    const candidateName =
+      (sessionData.candidateInfo?.name || "").trim() || (isSpanishSpeaker ? "candidato" : "there");
+    const appUrl = getOnboardingPublicBaseUrl(req);
+    const onboardingLink = `${appUrl}/onboarding?token=${preparedOnboarding.token}`;
+    const missingNames = missingDocTypes.map((dt) => getOnboardingReminderDocName(dt, isSpanishSpeaker));
+
+    // Channel 1: Email (independent)
+    let emailSent = false;
+    let emailSkippedReason: string | null = null;
+    const candidateEmail = (sessionData.candidateInfo?.email || "").trim();
+    if (!candidateEmail) {
+      emailSkippedReason = "no_email";
+    } else {
+      const transporter = getMailTransporter();
+      if (!transporter) {
+        console.warn("[Onboarding] Reminder email not sent: SMTP credentials not configured");
+        emailSkippedReason = "not_configured";
+      } else {
+        const subject = isSpanishSpeaker
+          ? "Recordatorio: faltan documentos – Ellianos Coffee"
+          : "Reminder: documents still needed – Ellianos Coffee";
+        const bulletList = missingNames.map((docName) => `- ${docName}`).join("\n");
+        const text = isSpanishSpeaker
+          ? `Hola ${candidateName},\n\nTodavía nos faltan los siguientes documentos requeridos para completar tu contratación:\n\n${bulletList}\n\nSúbelos de manera segura aquí:\n\n${onboardingLink}\n\nEste enlace vence en 7 días. No necesitas volver a enviar los documentos que ya subiste.\n\nSaludos,\nEl equipo de Ellianos`
+          : `Hi ${candidateName},\n\nWe are still missing the following required documents to complete your hiring process:\n\n${bulletList}\n\nPlease upload them securely here:\n\n${onboardingLink}\n\nThis link expires in 7 days. Documents you already uploaded do not need to be sent again.\n\nBest regards,\nThe Ellianos Team`;
+
+        try {
+          await transporter.sendMail({
+            from: MAIL_FROM,
+            to: candidateEmail,
+            subject,
+            text,
+          });
+          emailSent = true;
+          console.log(`[Onboarding] Reminder email sent to ${candidateEmail}`);
+        } catch (mailErr) {
+          console.warn("[Onboarding] Failed to send reminder email:", mailErr);
+          emailSkippedReason = "send_failed";
+        }
+      }
+    }
+
+    // Channel 2: SMS (independent)
+    let smsSent = false;
+    let smsSkippedReason: string | null = null;
+    const normalizedPhone = normalizePhoneForSms(sessionData.candidateInfo?.phone || "");
+    if (!normalizedPhone) {
+      smsSkippedReason = "no_phone";
+    } else {
+      const docsCommaList = missingNames.join(", ");
+      const smsText = isSpanishSpeaker
+        ? `Hola ${candidateName}, te escribe Ellianos Coffee. Aún nos falta: ${docsCommaList}. Súbelos aquí (el enlace vence en 7 días): ${onboardingLink}`
+        : `Hi ${candidateName}, this is Ellianos Coffee. We still need: ${docsCommaList}. Upload here (link expires in 7 days): ${onboardingLink}`;
+
+      smsSent = await sendInterviewSms(normalizedPhone, smsText);
+      if (!smsSent) {
+        smsSkippedReason = "sms_failed";
+      }
+    }
+
+    let finalOnboarding = preparedOnboarding;
+    if (emailSent || smsSent) {
+      const reminderSentAt = new Date().toISOString();
+      const nextReminderCount =
+        (typeof preparedOnboarding.reminderCount === "number" ? preparedOnboarding.reminderCount : 0) + 1;
+
+      if (firestoreClient) {
+        await firestoreClient.collection("interviews").doc(id).update({
+          "onboarding.reminderSentAt": reminderSentAt,
+          "onboarding.reminderCount": FieldValue.increment(1),
+        });
+      } else {
+        const freshLocal = await getSessionById(id);
+        if (freshLocal && freshLocal.onboarding) {
+          freshLocal.onboarding.reminderSentAt = reminderSentAt;
+          freshLocal.onboarding.reminderCount = nextReminderCount;
+          await upsertSession(freshLocal);
+        }
+      }
+
+      finalOnboarding = {
+        ...preparedOnboarding,
+        reminderSentAt,
+        reminderCount: nextReminderCount,
+      };
+    }
+
+    return res.json({
+      success: true,
+      missingDocTypes,
+      emailSent,
+      emailSkippedReason,
+      smsSent,
+      smsSkippedReason,
+      onboarding: finalOnboarding,
+    });
+  } catch (err: any) {
+    if (err?.httpStatus) {
+      return res.status(err.httpStatus).json({ error: err.message });
+    }
+    console.error("[Onboarding] Reminder endpoint error:", err);
+    return res.status(500).json({ error: "Failed to send onboarding reminder" });
+  }
+});
+
 app.post("/api/admin/sessions/:id/onboarding/renew", adminOnboardingLimiter, async (req, res) => {
   const authHeader = req.headers["x-admin-passcode"] as string | undefined;
   if (!verifyAdminAccess(authHeader, res)) return;

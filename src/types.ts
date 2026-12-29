@@ -81,6 +81,8 @@ export interface OnboardingState {
   documents: OnboardingDoc[];
   requiredDocTypes: string[];
   optionalDocTypes?: string[];
+  reminderSentAt?: string;
+  reminderCount?: number;
 }
 
 export interface LiveInterviewBlockStatus {

@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { InterviewSession, InterviewStatus, SecondInterviewGuide, SecondInterviewScores, Position } from '../types';
+import { InterviewSession, InterviewStatus, SecondInterviewGuide, SecondInterviewScores, Position, OnboardingState } from '../types';
 import { ArrowLeft, CheckCircle2, MessageSquare, ChevronRight, FileText, Trash2, Award, Copy, Check, ShieldCheck, LogOut, RefreshCw, Search, Mail, Phone, Loader2, AlertCircle, Clock, PlayCircle, ExternalLink, RotateCcw, Sparkles, Star, HelpCircle, Save, Printer, Calendar, Settings, User } from 'lucide-react';
 import clsx from 'clsx';
 import Markdown from 'react-markdown';
@@ -9,6 +9,7 @@ import { LiveInterviewPanel } from "./LiveInterviewPanel";
 import { InterviewScheduleCard } from "./InterviewScheduleCard";
 import { AdminScheduleView } from "./AdminScheduleView";
 import { AdminSettingsView } from "./AdminSettingsView";
+import { OnboardingDocsList, getOnboardingDocsProgress } from "./OnboardingDocsList";
 
 interface DashboardProps {
   adminToken: string | null;
@@ -1049,6 +1050,39 @@ ${t.copyContactStatus} ${effectiveStatusLabel}`;
   const inProgressCount = activeSessions.filter(s => getEffectiveStatus(s) === 'In Progress').length;
   const incompleteCount = activeSessions.filter(s => getEffectiveStatus(s) === 'Incomplete').length;
 
+  let onboardingDocsCompleteCount = 0;
+  let onboardingDocsIncompleteCount = 0;
+  let onboardingDocsNoUploadsCount = 0;
+  for (const s of activeSessions) {
+    if (!s.onboarding) continue;
+    const progress = getOnboardingDocsProgress(s.onboarding);
+    if (progress.hasAnyUploads) {
+      if (progress.isComplete) onboardingDocsCompleteCount += 1;
+      else onboardingDocsIncompleteCount += 1;
+    } else if (s.onboarding.token && s.onboarding.status !== 'completed') {
+      onboardingDocsNoUploadsCount += 1;
+    }
+  }
+  const onboardingDocsUploadedCount = onboardingDocsCompleteCount + onboardingDocsIncompleteCount;
+
+  const onboardingDocsFilteredSessions = activeSessions.filter(session => {
+    const candidateName = session.candidateInfo?.name?.toLowerCase() || '';
+    const candidateEmail = session.candidateInfo?.email?.toLowerCase() || '';
+    const candidatePhone = session.candidateInfo?.phone?.toLowerCase() || '';
+    const pos = session.position?.toLowerCase() || '';
+    const query = searchQuery.toLowerCase();
+
+    const matchesSearch = candidateName.includes(query) || candidateEmail.includes(query) || candidatePhone.includes(query) || pos.includes(query);
+    const matchesPosition = positionFilter === 'All' || session.position === positionFilter;
+    return matchesSearch && matchesPosition;
+  });
+
+  const handleUpdateSessionOnboarding = (sessionId: string, updatedOnboarding: OnboardingState) => {
+    setSessions((prev) =>
+      prev.map((s) => (s.id === sessionId ? { ...s, onboarding: updatedOnboarding } : s))
+    );
+  };
+
   const filteredSessions = activeSessions.filter(session => {
     const candidateName = session.candidateInfo?.name?.toLowerCase() || '';
     const candidateEmail = session.candidateInfo?.email?.toLowerCase() || '';
@@ -1568,7 +1602,7 @@ ${t.copyContactStatus} ${effectiveStatusLabel}`;
               </div>
 
               {/* KPI Filter Cards */}
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-6">
+              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-3 mb-6">
                 <button
                   onClick={() => setStatusFilter('All')}
                   className={clsx(
@@ -1645,6 +1679,36 @@ ${t.copyContactStatus} ${effectiveStatusLabel}`;
                     {incompleteCount}
                   </span>
                 </button>
+
+                <button
+                  onClick={() => {
+                    setStatusFilter('Onboarding Docs');
+                    fetchServerSessions();
+                  }}
+                  className={clsx(
+                    "p-4 rounded-2xl border text-left transition-all col-span-2 md:col-span-1",
+                    statusFilter === 'Onboarding Docs'
+                      ? "bg-emerald-50/80 border-emerald-600 ring-2 ring-emerald-600/10 shadow-sm"
+                      : "bg-white/60 border-[#E8DFD8] hover:bg-white"
+                  )}
+                >
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-[10px] uppercase tracking-widest font-bold text-emerald-900">
+                      {t.kpiOnboardingDocs}
+                    </span>
+                    <FileText className="w-3.5 h-3.5 text-emerald-700" />
+                  </div>
+                  <span className="text-2xl font-serif font-bold text-emerald-950 block">
+                    {onboardingDocsUploadedCount}
+                  </span>
+                  <span className="text-[11px] text-[#4B2C20]/70 block mt-1 leading-snug">
+                    {t.kpiOnboardingSummary(
+                      onboardingDocsCompleteCount,
+                      onboardingDocsIncompleteCount,
+                      onboardingDocsNoUploadsCount
+                    )}
+                  </span>
+                </button>
               </div>
 
               {/* Filters & Search Toolbar */}
@@ -1674,19 +1738,37 @@ ${t.copyContactStatus} ${effectiveStatusLabel}`;
 
                   <select
                     value={statusFilter}
-                    onChange={(e) => setStatusFilter(e.target.value)}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setStatusFilter(next);
+                      if (next === 'Onboarding Docs') {
+                        fetchServerSessions();
+                      }
+                    }}
                     className="px-3 py-2 bg-[#FAF7F2]/60 border border-[#E8DFD8] rounded-xl text-xs font-medium text-[#4B2C20] focus:outline-none focus:ring-2 focus:ring-[#D4A373]"
                   >
                     <option value="All">{t.allStatuses}</option>
                     <option value="Completed">{t.statusCompleted}</option>
                     <option value="In Progress">{t.statusInProgress}</option>
                     <option value="Incomplete">{t.statusIncomplete}</option>
+                    <option value="Onboarding Docs">{t.statusOnboardingDocs}</option>
                   </select>
                 </div>
               </div>
 
               {/* Candidates List */}
-              {activeSessions.length === 0 ? (
+              {statusFilter === 'Onboarding Docs' ? (
+                <OnboardingDocsList
+                  sessions={onboardingDocsFilteredSessions}
+                  adminToken={adminToken}
+                  t={t}
+                  onViewDocuments={(sessionId) => {
+                    setSelectedSessionId(sessionId);
+                    setActiveTab('onboarding');
+                  }}
+                  onOnboardingUpdated={handleUpdateSessionOnboarding}
+                />
+              ) : activeSessions.length === 0 ? (
                 <div className="text-center py-16 px-4 bg-white border border-[#E8DFD8] rounded-2xl">
                   <FileText className="w-12 h-12 text-[#D4A373]/50 mx-auto mb-4" />
                   <h3 className="text-lg font-serif font-medium text-[#4B2C20] mb-2">{t.emptyActiveTitle}</h3>
