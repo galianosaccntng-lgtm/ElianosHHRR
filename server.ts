@@ -128,8 +128,12 @@ try {
 
 function handleFirestoreError(context: string, e: any) {
   if (e?.code === 7 || e?.message?.includes('PERMISSION_DENIED')) {
-    console.warn(`[Storage] ${context}: Permission denied (Firestore API not enabled or configured). Falling back to local storage.`);
-    firestoreClient = null;
+    if (!isProductionService()) {
+      console.warn(`[Storage] ${context}: Permission denied (Firestore API not enabled or configured). Falling back to local storage.`);
+      firestoreClient = null;
+    } else {
+      console.error(`[Storage] ${context}: Permission denied in production; keeping firestoreClient active:`, e?.message || e);
+    }
   } else {
     console.warn(`[Storage] ${context}:`, e.message || e);
   }
@@ -1630,7 +1634,7 @@ function computeOnboardingStatus(
   return 'in_progress';
 }
 
-function ensureOnboardingInvite(session: any) {
+function ensureOnboardingInvite(session: any, extendExpiry: boolean = false) {
   const now = Date.now();
   const existing = session.onboarding;
   const hasValidToken =
@@ -1654,6 +1658,9 @@ function ensureOnboardingInvite(session: any) {
     session.onboarding = {
       ...existing,
       status,
+      ...(extendExpiry
+        ? { tokenExpiresAt: new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString() }
+        : {}),
       documents: existingDocs,
       requiredDocTypes,
       optionalDocTypes,
@@ -1756,7 +1763,7 @@ app.post("/api/admin/sessions/:id/onboarding/invite", adminOnboardingLimiter, as
     return res.status(400).json({ error: "Onboarding is already completed" });
   }
 
-  ensureOnboardingInvite(session);
+  ensureOnboardingInvite(session, true);
   await upsertSession(session);
 
   const emailResult = await sendOnboardingEmail(session, req);
@@ -1780,7 +1787,7 @@ app.post("/api/admin/sessions/:id/onboarding/send-sms", adminOnboardingLimiter, 
     return res.status(400).json({ error: "Onboarding is already completed" });
   }
 
-  ensureOnboardingInvite(session);
+  ensureOnboardingInvite(session, true);
   await upsertSession(session);
 
   if (!isProductionService()) {
@@ -3205,7 +3212,11 @@ app.post("/api/admin/sessions/:id/schedule-interview", appointmentAdminLimiter, 
 
   // Send SMS via RingCentral
   let smsSent = false;
-  if (appointment.candidatePhone) {
+  let smsSkippedReason: string | undefined;
+  if (!isProductionService()) {
+    console.warn(`[Appointments] SMS skipped: non-production service (K_SERVICE=${process.env.K_SERVICE || 'unset'})`);
+    smsSkippedReason = "non_production";
+  } else if (appointment.candidatePhone) {
     const formattedTime = formatFloridaDateTime(appointment.startUtc, effectiveLang);
     const locName = settings.interviewLocationName;
     const locAddr = settings.interviewLocationAddress;
@@ -3225,6 +3236,7 @@ app.post("/api/admin/sessions/:id/schedule-interview", appointmentAdminLimiter, 
     success: true,
     appointment,
     smsSent,
+    ...(smsSkippedReason ? { smsSkippedReason } : {}),
     confirmLink
   });
 });
@@ -3282,12 +3294,16 @@ app.post("/api/admin/appointments/:id/reschedule", appointmentAdminLimiter, asyn
 
   // Resend SMS
   let smsSent = false;
+  let smsSkippedReason: string | undefined;
   const appUrl = (process.env.APP_URL ? process.env.APP_URL.trim() : "").replace(/\/$/, "");
   const baseOrigin = appUrl || `${req.protocol}://${req.get("host")}`;
   const confirmLink = `${baseOrigin}/confirm-interview?token=${appointment.token}`;
   const lang = appointment.createdByLang || 'en';
 
-  if (appointment.candidatePhone) {
+  if (!isProductionService()) {
+    console.warn(`[Appointments] Reschedule SMS skipped: non-production service (K_SERVICE=${process.env.K_SERVICE || 'unset'})`);
+    smsSkippedReason = "non_production";
+  } else if (appointment.candidatePhone) {
     const formattedTime = formatFloridaDateTime(appointment.startUtc, lang);
     const locName = settings.interviewLocationName;
     const locAddr = settings.interviewLocationAddress;
@@ -3301,7 +3317,13 @@ app.post("/api/admin/appointments/:id/reschedule", appointmentAdminLimiter, asyn
   appointment.smsSent = smsSent;
   await upsertAppointment(appointment);
 
-  res.json({ success: true, appointment, smsSent, confirmLink });
+  res.json({
+    success: true,
+    appointment,
+    smsSent,
+    ...(smsSkippedReason ? { smsSkippedReason } : {}),
+    confirmLink
+  });
 });
 
 app.get("/api/admin/sessions/:id/appointment", appointmentAdminLimiter, async (req, res) => {
