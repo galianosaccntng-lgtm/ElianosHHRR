@@ -1607,7 +1607,7 @@ ${(messages || []).map((m: any) => `[${(m.role || "USER").toUpperCase()}]: ${m.p
   }
 });
 
-const REQUIRED_DOC_TYPES = ['i9_document_1', 'w4_form'];
+const REQUIRED_DOC_TYPES = ['photo_id', 'i9_document_1', 'w4_form'];
 const OPTIONAL_DOC_TYPES = ['i9_document_2', 'ssn_card', 'age_proof', 'direct_deposit', 'emergency_contact'];
 
 function isProductionService(): boolean {
@@ -1644,14 +1644,23 @@ function ensureOnboardingInvite(session: any, extendExpiry: boolean = false) {
 
   const existingDocs = Array.isArray(existing?.documents) ? existing.documents : [];
   const hasExistingRequired = Array.isArray(existing?.requiredDocTypes) && existing.requiredDocTypes.length > 0;
-  const requiredDocTypes = hasExistingRequired ? existing.requiredDocTypes : [...REQUIRED_DOC_TYPES];
-  const optionalDocTypes = Array.isArray(existing?.optionalDocTypes)
-    ? existing.optionalDocTypes
-    : (hasExistingRequired ? [] : [...OPTIONAL_DOC_TYPES]);
+  const shouldUpgradeCurrentInvite =
+    hasExistingRequired &&
+    existing.requiredDocTypes.includes('i9_document_1') &&
+    existing.status !== 'completed';
+
+  const requiredDocTypes = shouldUpgradeCurrentInvite
+    ? [...REQUIRED_DOC_TYPES]
+    : (hasExistingRequired ? existing.requiredDocTypes : [...REQUIRED_DOC_TYPES]);
+  const optionalDocTypes = shouldUpgradeCurrentInvite
+    ? [...OPTIONAL_DOC_TYPES]
+    : (Array.isArray(existing?.optionalDocTypes)
+      ? existing.optionalDocTypes
+      : (hasExistingRequired ? [] : [...OPTIONAL_DOC_TYPES]));
 
   if (existing && hasValidToken) {
     const status =
-      !existing.status || existing.status === 'not_started'
+      shouldUpgradeCurrentInvite || !existing.status || existing.status === 'not_started'
         ? computeOnboardingStatus(existingDocs, requiredDocTypes, true)
         : existing.status;
 
@@ -1672,7 +1681,7 @@ function ensureOnboardingInvite(session: any, extendExpiry: boolean = false) {
   const nowIso = new Date(now).toISOString();
   const tokenExpiresAt = new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString();
   const status =
-    !existing || !existing.status || existing.status === 'not_started'
+    shouldUpgradeCurrentInvite || !existing || !existing.status || existing.status === 'not_started'
       ? computeOnboardingStatus(existingDocs, requiredDocTypes, true)
       : existing.status;
 

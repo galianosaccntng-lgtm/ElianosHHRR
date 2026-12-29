@@ -24,14 +24,24 @@ interface DocMetadata {
 }
 
 const DOC_METADATA: Record<string, DocMetadata> = {
+  photo_id: {
+    label: {
+      en: 'Government-issued photo ID',
+      es: 'Identificación oficial con foto',
+    },
+    help: {
+      en: "Driver's license, state ID, passport, or another government-issued photo ID. If you are under 18 and don't have one, a school ID with photo is accepted. This is for your employee file and is separate from Form I-9.",
+      es: 'Licencia de conducir, ID estatal, pasaporte u otra identificación oficial con foto. Si eres menor de 18 y no tienes una, se acepta una identificación escolar con foto. Es para tu expediente de empleado y es independiente del Formulario I-9.',
+    },
+  },
   i9_document_1: {
     label: {
       en: 'Proof of identity and work authorization (Form I-9)',
       es: 'Prueba de identidad y autorización de trabajo (Formulario I-9)',
     },
     help: {
-      en: "You choose which documents to present. Option 1: ONE document from List A (for example, U.S. passport or Permanent Resident Card). Option 2: ONE from List B (for example, driver's license or state ID) plus ONE from List C (for example, birth certificate or unrestricted Social Security card). These are only examples; see the full list. Bring the originals on your first day.",
-      es: 'Tú eliges qué documentos presentar. Opción 1: UN documento de la Lista A (por ejemplo, pasaporte de EE. UU. o tarjeta de residente permanente). Opción 2: UNO de la Lista B (por ejemplo, licencia de conducir o identificación estatal) más UNO de la Lista C (por ejemplo, acta de nacimiento o tarjeta de Seguro Social sin restricciones). Son solo ejemplos; consulta la lista completa. Trae los originales tu primer día.',
+      en: "You choose which documents to present. Option 1: ONE document from List A (for example, U.S. passport or Permanent Resident Card). Option 2: ONE from List B (for example, driver's license or state ID) plus ONE from List C (for example, birth certificate or unrestricted Social Security card). These are only examples; see the full list. Bring the originals on your first day. You may use the same photo ID you uploaded above if you choose; in that case, upload it here too.",
+      es: 'Tú eliges qué documentos presentar. Opción 1: UN documento de la Lista A (por ejemplo, pasaporte de EE. UU. o tarjeta de residente permanente). Opción 2: UNO de la Lista B (por ejemplo, licencia de conducir o identificación estatal) más UNO de la Lista C (por ejemplo, acta de nacimiento o tarjeta de Seguro Social sin restricciones). Son solo ejemplos; consulta la lista completa. Trae los originales tu primer día. Si lo prefieres, puedes usar la misma identificación con foto que subiste arriba; en ese caso, súbela también aquí.',
     },
     linkUrl: 'https://www.uscis.gov/i-9-central/form-i-9-acceptable-documents',
     linkText: {
@@ -84,13 +94,7 @@ const DOC_METADATA: Record<string, DocMetadata> = {
       es: 'Contacto de emergencia (opcional)',
     },
   },
-  // Legacy document types preserved for existing sessions
-  photo_id: {
-    label: {
-      en: 'Photo ID',
-      es: 'Identificación con Foto',
-    },
-  },
+  // Legacy document type preserved for existing sessions
   work_authorization: {
     label: {
       en: 'Work Authorization (I-9)',
