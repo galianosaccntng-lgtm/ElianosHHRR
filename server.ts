@@ -1603,31 +1603,129 @@ ${(messages || []).map((m: any) => `[${(m.role || "USER").toUpperCase()}]: ${m.p
   }
 });
 
-const REQUIRED_DOC_TYPES = ['photo_id', 'work_authorization', 'direct_deposit', 'emergency_contact'];
+const REQUIRED_DOC_TYPES = ['i9_document_1', 'w4_form'];
+const OPTIONAL_DOC_TYPES = ['i9_document_2', 'age_proof', 'direct_deposit', 'emergency_contact'];
 
-async function sendOnboardingEmail(session: any): Promise<boolean> {
+function isProductionService(): boolean {
+  return process.env.K_SERVICE === 'ellianos-coffee-hiring-portal';
+}
+
+function isOnboardingSpanishSpeaker(session: any): boolean {
+  const userResponses = (session.messages || []).filter((m: any) => m.role === "user");
+  const allUserText = userResponses.map((m: any) => m.parts?.[0]?.text || "").join(" ").toLowerCase();
+  return allUserText.includes("gracias") || allUserText.includes("hola");
+}
+
+function computeOnboardingStatus(
+  documents: any[],
+  requiredDocTypes: string[],
+  allowInvitedWhenEmpty: boolean = false
+): 'invited' | 'in_progress' | 'submitted' {
+  const docs = Array.isArray(documents) ? documents : [];
+  const reqTypes = Array.isArray(requiredDocTypes) ? requiredDocTypes : [];
+  const allRequiredPresent =
+    reqTypes.length > 0 && reqTypes.every((rt) => docs.some((d: any) => d.docType === rt));
+  if (allRequiredPresent) return 'submitted';
+  if (allowInvitedWhenEmpty && docs.length === 0) return 'invited';
+  return 'in_progress';
+}
+
+function ensureOnboardingInvite(session: any) {
+  const now = Date.now();
+  const existing = session.onboarding;
+  const hasValidToken =
+    Boolean(existing?.token) &&
+    Boolean(existing?.tokenExpiresAt) &&
+    new Date(existing.tokenExpiresAt).getTime() > now;
+
+  const existingDocs = Array.isArray(existing?.documents) ? existing.documents : [];
+  const hasExistingRequired = Array.isArray(existing?.requiredDocTypes) && existing.requiredDocTypes.length > 0;
+  const requiredDocTypes = hasExistingRequired ? existing.requiredDocTypes : [...REQUIRED_DOC_TYPES];
+  const optionalDocTypes = Array.isArray(existing?.optionalDocTypes)
+    ? existing.optionalDocTypes
+    : (hasExistingRequired ? [] : [...OPTIONAL_DOC_TYPES]);
+
+  if (existing && hasValidToken) {
+    const status =
+      !existing.status || existing.status === 'not_started'
+        ? computeOnboardingStatus(existingDocs, requiredDocTypes, true)
+        : existing.status;
+
+    session.onboarding = {
+      ...existing,
+      status,
+      documents: existingDocs,
+      requiredDocTypes,
+      optionalDocTypes,
+    };
+    return session.onboarding;
+  }
+
+  const token = crypto.randomUUID() + crypto.randomBytes(32).toString('base64url');
+  const nowIso = new Date(now).toISOString();
+  const tokenExpiresAt = new Date(now + 7 * 24 * 60 * 60 * 1000).toISOString();
+  const status =
+    !existing || !existing.status || existing.status === 'not_started'
+      ? computeOnboardingStatus(existingDocs, requiredDocTypes, true)
+      : existing.status;
+
+  session.onboarding = {
+    ...(existing || {}),
+    status,
+    token,
+    tokenExpiresAt,
+    invitedAt: existing?.invitedAt || nowIso,
+    documents: existingDocs,
+    requiredDocTypes,
+    optionalDocTypes,
+  };
+  return session.onboarding;
+}
+
+function getOnboardingPublicBaseUrl(req?: express.Request): string {
+  const configured = (process.env.APP_URL || "").trim().replace(/\/$/, "");
+  if (configured) return configured;
+  if (req) {
+    const host = req.get("host");
+    if (host) return `${req.protocol}://${host}`;
+  }
+  return "";
+}
+
+async function sendOnboardingEmail(
+  session: any,
+  req?: express.Request
+): Promise<{ sent: boolean; skippedReason: string | null }> {
+  if (!isProductionService()) {
+    console.warn(`[Onboarding] Email skipped: non-production service (K_SERVICE=${process.env.K_SERVICE || 'unset'})`);
+    return { sent: false, skippedReason: 'non_production' };
+  }
+
+  if (!session.candidateInfo?.email) {
+    console.warn("[Onboarding] Email skipped: candidate has no email address");
+    return { sent: false, skippedReason: 'no_email' };
+  }
+
   const transporter = getMailTransporter();
   if (!transporter) {
     console.warn("[Onboarding] Email no enviado: credenciales SMTP no configuradas");
-    return false;
+    return { sent: false, skippedReason: 'not_configured' };
   }
 
   if (!session.onboarding || !session.onboarding.token) {
-    return false;
+    return { sent: false, skippedReason: 'missing_token' };
   }
 
-  const appUrl = process.env.APP_URL ? process.env.APP_URL.trim() : "";
+  const appUrl = getOnboardingPublicBaseUrl(req);
   const onboardingLink = `${appUrl}/onboarding?token=${session.onboarding.token}`;
-  
-  const candidateName = session.candidateInfo?.name || "there";
-  const userResponses = (session.messages || []).filter((m: any) => m.role === "user");
-  const allUserText = userResponses.map((m: any) => m.parts?.[0]?.text || "").join(" ").toLowerCase();
-  const isSpanishSpeaker = allUserText.includes("gracias") || allUserText.includes("hola");
 
-  const subject = isSpanishSpeaker 
-    ? `¡Felicidades y Bienvenido/a a Ellianos Coffee!` 
+  const candidateName = session.candidateInfo?.name || "there";
+  const isSpanishSpeaker = isOnboardingSpanishSpeaker(session);
+
+  const subject = isSpanishSpeaker
+    ? `¡Felicidades y Bienvenido/a a Ellianos Coffee!`
     : `Congratulations and Welcome to Ellianos Coffee!`;
-    
+
   const text = isSpanishSpeaker
     ? `Hola ${candidateName},\n\n¡Felicidades por haber sido contratado/a para unirte a Ellianos Coffee!\n\nPor favor, completa tu proceso de incorporación (onboarding) y sube tus documentos requeridos de manera segura a través de este enlace:\n\n${onboardingLink}\n\nEste enlace caducará en 7 días.\n\nSaludos,\nEl equipo de Ellianos`
     : `Hi ${candidateName},\n\nCongratulations on being hired to join Ellianos Coffee!\n\nPlease complete your onboarding and securely upload your required documents via this link:\n\n${onboardingLink}\n\nThis link will expire in 7 days.\n\nBest regards,\nThe Ellianos Team`;
@@ -1640,10 +1738,10 @@ async function sendOnboardingEmail(session: any): Promise<boolean> {
       text,
     });
     console.log(`[Onboarding] Email enviado a ${session.candidateInfo.email}`);
-    return true;
+    return { sent: true, skippedReason: null };
   } catch (e) {
     console.warn("Failed to send onboarding email", e);
-    return false;
+    return { sent: false, skippedReason: 'send_failed' };
   }
 }
 
@@ -1654,23 +1752,90 @@ app.post("/api/admin/sessions/:id/onboarding/invite", adminOnboardingLimiter, as
   const { id } = req.params;
   const session = await getSessionById(id);
   if (!session) return res.status(404).json({ error: "Session not found" });
+  if (session.onboarding?.status === 'completed') {
+    return res.status(400).json({ error: "Onboarding is already completed" });
+  }
 
-  const token = crypto.randomUUID() + crypto.randomBytes(32).toString('base64url');
-  const tokenExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-
-  session.onboarding = {
-    status: 'invited',
-    token,
-    tokenExpiresAt,
-    invitedAt: new Date().toISOString(),
-    documents: session.onboarding?.documents || [],
-    requiredDocTypes: REQUIRED_DOC_TYPES
-  };
-
+  ensureOnboardingInvite(session);
   await upsertSession(session);
-  const emailSent = await sendOnboardingEmail(session);
 
-  res.json({ success: true, emailSent, onboarding: session.onboarding });
+  const emailResult = await sendOnboardingEmail(session, req);
+
+  res.json({
+    success: true,
+    emailSent: emailResult.sent,
+    emailSkippedReason: emailResult.skippedReason,
+    onboarding: session.onboarding,
+  });
+});
+
+app.post("/api/admin/sessions/:id/onboarding/send-sms", adminOnboardingLimiter, async (req, res) => {
+  const authHeader = req.headers["x-admin-passcode"] as string | undefined;
+  if (!verifyAdminAccess(authHeader, res)) return;
+
+  const { id } = req.params;
+  const session = await getSessionById(id);
+  if (!session) return res.status(404).json({ error: "Session not found" });
+  if (session.onboarding?.status === 'completed') {
+    return res.status(400).json({ error: "Onboarding is already completed" });
+  }
+
+  ensureOnboardingInvite(session);
+  await upsertSession(session);
+
+  if (!isProductionService()) {
+    console.warn(`[Onboarding] SMS skipped: non-production service (K_SERVICE=${process.env.K_SERVICE || 'unset'})`);
+    return res.json({
+      success: true,
+      smsSent: false,
+      smsSkippedReason: "non_production",
+      onboarding: session.onboarding,
+    });
+  }
+
+  const normalizedPhone = normalizePhoneForSms(session.candidateInfo?.phone || "");
+  if (!normalizedPhone) {
+    return res.json({
+      success: true,
+      smsSent: false,
+      smsSkippedReason: "no_phone",
+      onboarding: session.onboarding,
+    });
+  }
+
+  const appUrl = getOnboardingPublicBaseUrl(req);
+  const onboardingLink = `${appUrl}/onboarding?token=${session.onboarding.token}`;
+  const isSpanishSpeaker = isOnboardingSpanishSpeaker(session);
+  const candidateName = (session.candidateInfo?.name || "").trim() || (isSpanishSpeaker ? "candidato" : "there");
+
+  const smsText = isSpanishSpeaker
+    ? `Hola ${candidateName}, te escribe Ellianos Coffee. Sube tus documentos de contratación aquí (el enlace vence en 7 días): ${onboardingLink}`
+    : `Hi ${candidateName}, this is Ellianos Coffee. Please upload your new hire documents here (link expires in 7 days): ${onboardingLink}`;
+
+  const smsSent = await sendInterviewSms(normalizedPhone, smsText);
+  return res.json({
+    success: true,
+    smsSent,
+    smsSkippedReason: smsSent ? null : "sms_failed",
+    onboarding: session.onboarding,
+  });
+});
+
+app.post("/api/admin/sessions/:id/onboarding/link", async (req, res) => {
+  const authHeader = req.headers["x-admin-passcode"] as string | undefined;
+  if (!verifyAdminAccess(authHeader, res)) return;
+
+  const { id } = req.params;
+  const session = await getSessionById(id);
+  if (!session) return res.status(404).json({ error: "Session not found" });
+  if (session.onboarding?.status === 'completed') {
+    return res.status(400).json({ error: "Onboarding is already completed" });
+  }
+
+  ensureOnboardingInvite(session);
+  await upsertSession(session);
+
+  return res.json({ success: true, onboarding: session.onboarding });
 });
 
 app.post("/api/admin/sessions/:id/onboarding/renew", adminOnboardingLimiter, async (req, res) => {
@@ -1678,19 +1843,29 @@ app.post("/api/admin/sessions/:id/onboarding/renew", adminOnboardingLimiter, asy
   if (!verifyAdminAccess(authHeader, res)) return;
 
   const { id } = req.params;
-  const sessions = await getStoredSessions();
-  const session = sessions.find((s) => s.id === id);
+  const session = await getSessionById(id);
   if (!session || !session.onboarding) return res.status(404).json({ error: "Session or onboarding not found" });
 
   const token = crypto.randomUUID() + crypto.randomBytes(32).toString('base64url');
   session.onboarding.token = token;
   session.onboarding.tokenExpiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
-  session.onboarding.status = session.onboarding.status === 'completed' ? 'invited' : session.onboarding.status;
+  if (session.onboarding.status === 'completed') {
+    session.onboarding.status = computeOnboardingStatus(
+      session.onboarding.documents || [],
+      session.onboarding.requiredDocTypes || [],
+      true
+    );
+  }
 
   await upsertSession(session);
-  const emailSent = await sendOnboardingEmail(session);
+  const emailResult = await sendOnboardingEmail(session, req);
 
-  res.json({ success: true, emailSent, onboarding: session.onboarding });
+  res.json({
+    success: true,
+    emailSent: emailResult.sent,
+    emailSkippedReason: emailResult.skippedReason,
+    onboarding: session.onboarding,
+  });
 });
 
 app.get("/api/admin/sessions/:id/onboarding/doc/:docType/url", async (req, res) => {
@@ -1698,73 +1873,32 @@ app.get("/api/admin/sessions/:id/onboarding/doc/:docType/url", async (req, res) 
   if (!verifyAdminAccess(authHeader, res)) return;
 
   if (!storageClient || !ONBOARDING_BUCKET) {
-    return res.status(503).json({ error: "El almacenamiento de documentos no está configurado" });
+    return res.status(503).json({ error: "Document storage is not configured" });
   }
 
   const { id, docType } = req.params;
-  const sessions = await getStoredSessions();
-  const session = sessions.find((s) => s.id === id);
+  const session = await getSessionById(id);
   const doc = session?.onboarding?.documents?.find((d: any) => d.docType === docType);
   if (!doc) return res.status(404).json({ error: "Document not found" });
 
   try {
-    let url: string | undefined = undefined;
-    if (storageClient && ONBOARDING_BUCKET) {
-      try {
-        const [signedUrl] = await storageClient.bucket(ONBOARDING_BUCKET).file(doc.storagePath).getSignedUrl({
-          version: 'v4',
-          action: 'read',
-          expires: Date.now() + 15 * 60 * 1000,
-        });
-        url = signedUrl;
-      } catch (gcsErr: any) {
-        if (gcsErr?.message?.includes('access') || gcsErr?.message?.includes('PERMISSION_DENIED')) {
-          console.warn("[Storage] Sandbox permissions error. Falling back to local URL.");
-        } else {
-          throw gcsErr;
-        }
-      }
-    }
-
-    if (!url) {
-      // Local fallback URL
-      url = `/api/admin/sessions/${id}/onboarding/doc/${docType}/local?token=${req.headers["x-admin-passcode"]}`;
-    }
-
-    res.json({ url });
+    const [signedUrl] = await storageClient.bucket(ONBOARDING_BUCKET).file(doc.storagePath).getSignedUrl({
+      version: 'v4',
+      action: 'read',
+      expires: Date.now() + 15 * 60 * 1000,
+    });
+    return res.json({ url: signedUrl });
   } catch (err) {
-    console.error("Signed URL error:", err);
-    res.status(500).json({ error: "Failed to generate signed URL" });
+    console.error("[Onboarding] Signed URL error:", err);
+    return res.status(500).json({ error: "Failed to generate secure download link" });
   }
-});
-
-app.get("/api/admin/sessions/:id/onboarding/doc/:docType/local", async (req, res) => {
-  const token = req.query.token as string | undefined;
-  if (!verifyAdminAccess(token, res)) return;
-
-  const { id, docType } = req.params;
-  const sessions = await getStoredSessions();
-  const session = sessions.find((s) => s.id === id);
-  const doc = session?.onboarding?.documents?.find((d: any) => d.docType === docType);
-  if (!doc) return res.status(404).json({ error: "Document not found" });
-
-  const path = require('path');
-  const fs = require('fs');
-  const localPath = path.join(process.cwd(), "data", doc.storagePath);
-  
-  if (!fs.existsSync(localPath)) {
-    return res.status(404).json({ error: "Local file not found" });
-  }
-  
-  res.sendFile(localPath);
 });
 
 app.post("/api/admin/sessions/:id/onboarding/complete", async (req, res) => {
   const authHeader = req.headers["x-admin-passcode"] as string | undefined;
   if (!verifyAdminAccess(authHeader, res)) return;
   const { id } = req.params;
-  const sessions = await getStoredSessions();
-  const session = sessions.find((s) => s.id === id);
+  const session = await getSessionById(id);
   if (session && session.onboarding) {
     session.onboarding.status = 'completed';
     session.onboarding.tokenExpiresAt = new Date().toISOString();
@@ -1779,54 +1913,166 @@ app.delete("/api/admin/sessions/:id/onboarding/doc/:docType", async (req, res) =
   const authHeader = req.headers["x-admin-passcode"] as string | undefined;
   if (!verifyAdminAccess(authHeader, res)) return;
   const { id, docType } = req.params;
-  const sessions = await getStoredSessions();
-  const session = sessions.find((s) => s.id === id);
-  if (!session || !session.onboarding) return res.status(404).json({ error: "Not found" });
-  
-  const docIdx = session.onboarding.documents.findIndex((d: any) => d.docType === docType);
-  if (docIdx === -1) return res.status(404).json({ error: "Document not found" });
 
-  const doc = session.onboarding.documents[docIdx];
-  
-  if (storageClient && ONBOARDING_BUCKET) {
-    try {
-      await storageClient.bucket(ONBOARDING_BUCKET).file(doc.storagePath).delete();
-    } catch (e) {
-      console.warn("Storage deletion error", e);
+  try {
+    let deletedStoragePath: string | null = null;
+    let updatedOnboarding: any = null;
+
+    if (firestoreClient) {
+      const fsClient = firestoreClient;
+      const docRef = fsClient.collection("interviews").doc(id);
+      const txResult = await fsClient.runTransaction(async (tx) => {
+        const snap = await tx.get(docRef);
+        if (!snap.exists) {
+          const e: any = new Error("Not found");
+          e.httpStatus = 404;
+          throw e;
+        }
+        const currentData = snap.data() || {};
+        const currentOnboarding = currentData.onboarding;
+        if (!currentOnboarding) {
+          const e: any = new Error("Not found");
+          e.httpStatus = 404;
+          throw e;
+        }
+        const currentDocs = Array.isArray(currentOnboarding.documents) ? [...currentOnboarding.documents] : [];
+        const docIdx = currentDocs.findIndex((d: any) => d.docType === docType);
+        if (docIdx === -1) {
+          const e: any = new Error("Document not found");
+          e.httpStatus = 404;
+          throw e;
+        }
+
+        const removedDoc = currentDocs[docIdx];
+        const nextDocs = currentDocs.filter((d: any) => d.docType !== docType);
+        const nextStatus =
+          currentOnboarding.status === 'completed'
+            ? 'completed'
+            : computeOnboardingStatus(nextDocs, currentOnboarding.requiredDocTypes || [], true);
+
+        const nextOnboarding = {
+          ...currentOnboarding,
+          documents: nextDocs,
+          status: nextStatus,
+        };
+        tx.update(docRef, { onboarding: nextOnboarding });
+        return { deletedStoragePath: removedDoc.storagePath || null, updatedOnboarding: nextOnboarding };
+      });
+
+      deletedStoragePath = txResult.deletedStoragePath;
+      updatedOnboarding = txResult.updatedOnboarding;
+    } else {
+      const session = await getSessionById(id);
+      if (!session || !session.onboarding) return res.status(404).json({ error: "Not found" });
+      const currentDocs = Array.isArray(session.onboarding.documents) ? [...session.onboarding.documents] : [];
+      const docIdx = currentDocs.findIndex((d: any) => d.docType === docType);
+      if (docIdx === -1) return res.status(404).json({ error: "Document not found" });
+
+      deletedStoragePath = currentDocs[docIdx].storagePath || null;
+      const nextDocs = currentDocs.filter((d: any) => d.docType !== docType);
+      const nextStatus =
+        session.onboarding.status === 'completed'
+          ? 'completed'
+          : computeOnboardingStatus(nextDocs, session.onboarding.requiredDocTypes || [], true);
+
+      session.onboarding = {
+        ...session.onboarding,
+        documents: nextDocs,
+        status: nextStatus,
+      };
+      await upsertSession(session);
+      updatedOnboarding = session.onboarding;
     }
-  }
 
-  session.onboarding.documents.splice(docIdx, 1);
-  if (session.onboarding.documents.length < session.onboarding.requiredDocTypes.length) {
-    session.onboarding.status = session.onboarding.documents.length === 0 ? 'invited' : 'in_progress';
+    if (deletedStoragePath && storageClient && ONBOARDING_BUCKET) {
+      try {
+        await storageClient.bucket(ONBOARDING_BUCKET).file(deletedStoragePath).delete();
+      } catch (e) {
+        console.warn("[Onboarding] Storage deletion error after commit:", e);
+      }
+    }
+
+    return res.json({ success: true, onboarding: updatedOnboarding });
+  } catch (err: any) {
+    if (err?.httpStatus) {
+      return res.status(err.httpStatus).json({ error: err.message });
+    }
+    console.error("[Onboarding] Delete document transaction error:", err);
+    return res.status(500).json({ error: "Failed to delete document" });
   }
-  
-  await upsertSession(session);
-  res.json({ success: true, onboarding: session.onboarding });
 });
 
 app.delete("/api/admin/sessions/:id/onboarding/all", async (req, res) => {
   const authHeader = req.headers["x-admin-passcode"] as string | undefined;
   if (!verifyAdminAccess(authHeader, res)) return;
   const { id } = req.params;
-  const sessions = await getStoredSessions();
-  const session = sessions.find((s) => s.id === id);
-  if (!session || !session.onboarding) return res.status(404).json({ error: "Not found" });
 
-  if (storageClient && ONBOARDING_BUCKET) {
-    for (const doc of session.onboarding.documents) {
-      try {
-        await storageClient.bucket(ONBOARDING_BUCKET).file(doc.storagePath).delete();
-      } catch (e) {
-         console.warn("Failed to delete doc", e);
+  try {
+    let pathsToDelete: string[] = [];
+    let updatedOnboarding: any = null;
+
+    if (firestoreClient) {
+      const fsClient = firestoreClient;
+      const docRef = fsClient.collection("interviews").doc(id);
+      const txResult = await fsClient.runTransaction(async (tx) => {
+        const snap = await tx.get(docRef);
+        if (!snap.exists) {
+          const e: any = new Error("Not found");
+          e.httpStatus = 404;
+          throw e;
+        }
+        const currentData = snap.data() || {};
+        const currentOnboarding = currentData.onboarding;
+        if (!currentOnboarding) {
+          const e: any = new Error("Not found");
+          e.httpStatus = 404;
+          throw e;
+        }
+
+        const existingDocs = Array.isArray(currentOnboarding.documents) ? currentOnboarding.documents : [];
+        const docPaths = existingDocs.map((d: any) => d.storagePath).filter(Boolean);
+        const nextStatus = currentOnboarding.status === 'completed' ? 'completed' : 'invited';
+        const nextOnboarding = {
+          ...currentOnboarding,
+          documents: [],
+          status: nextStatus,
+        };
+        tx.update(docRef, { onboarding: nextOnboarding });
+        return { docPaths, updatedOnboarding: nextOnboarding };
+      });
+      pathsToDelete = txResult.docPaths;
+      updatedOnboarding = txResult.updatedOnboarding;
+    } else {
+      const session = await getSessionById(id);
+      if (!session || !session.onboarding) return res.status(404).json({ error: "Not found" });
+      pathsToDelete = (session.onboarding.documents || []).map((d: any) => d.storagePath).filter(Boolean);
+      session.onboarding = {
+        ...session.onboarding,
+        documents: [],
+        status: session.onboarding.status === 'completed' ? 'completed' : 'invited',
+      };
+      await upsertSession(session);
+      updatedOnboarding = session.onboarding;
+    }
+
+    if (storageClient && ONBOARDING_BUCKET) {
+      for (const storagePath of pathsToDelete) {
+        try {
+          await storageClient.bucket(ONBOARDING_BUCKET).file(storagePath).delete();
+        } catch (e) {
+          console.warn("[Onboarding] Failed to delete doc from GCS:", e);
+        }
       }
     }
-  }
 
-  session.onboarding.documents = [];
-  session.onboarding.status = 'invited';
-  await upsertSession(session);
-  res.json({ success: true, onboarding: session.onboarding });
+    return res.json({ success: true, onboarding: updatedOnboarding });
+  } catch (err: any) {
+    if (err?.httpStatus) {
+      return res.status(err.httpStatus).json({ error: err.message });
+    }
+    console.error("[Onboarding] Delete all documents transaction error:", err);
+    return res.status(500).json({ error: "Failed to delete documents" });
+  }
 });
 
 
@@ -1847,16 +2093,43 @@ async function getSessionByToken(token: string) {
   return sessions.find(s => s.onboarding && s.onboarding.token === token);
 }
 
+const handleOnboardingFileUpload: express.RequestHandler = (req, res, next) => {
+  upload.single("file")(req, res, (err: any) => {
+    if (err) {
+      if (err instanceof multer.MulterError && err.code === "LIMIT_FILE_SIZE") {
+        return res.status(413).json({
+          error: "File is too large (max 10 MB)",
+          code: "FILE_TOO_LARGE",
+        });
+      }
+      console.error("[Onboarding] File upload middleware error:", err);
+      return res.status(400).json({
+        error: err.message || "Invalid file upload",
+        code: "UPLOAD_ERROR",
+      });
+    }
+    next();
+  });
+};
+
 app.get("/api/onboarding/session", async (req, res) => {
   const { token } = req.query;
-  if (typeof token !== 'string' || !token) return res.status(400).json({ error: "Missing token" });
+  if (typeof token !== 'string' || !token) {
+    return res.status(400).json({ error: "Missing token", code: "MISSING_TOKEN" });
+  }
 
   const session = await getSessionByToken(token);
-  if (!session || !session.onboarding) return res.status(404).json({ error: "Invalid token" });
+  if (!session || !session.onboarding) {
+    return res.status(404).json({ error: "Invalid token", code: "INVALID_TOKEN" });
+  }
 
   const isExpired = new Date(session.onboarding.tokenExpiresAt).getTime() < Date.now();
-  if (isExpired) return res.status(403).json({ error: "Token expired" });
-  if (session.onboarding.status === 'completed') return res.status(403).json({ error: "Onboarding completed" });
+  if (isExpired) {
+    return res.status(403).json({ error: "Token expired", code: "TOKEN_EXPIRED" });
+  }
+  if (session.onboarding.status === 'completed') {
+    return res.status(403).json({ error: "Onboarding completed", code: "ONBOARDING_COMPLETED" });
+  }
 
   const userResponses = (session.messages || []).filter((m: any) => m.role === "user");
   const allUserText = userResponses.map((m: any) => m.parts?.[0]?.text || "").join(" ").toLowerCase();
@@ -1865,8 +2138,9 @@ app.get("/api/onboarding/session", async (req, res) => {
   res.json({
     candidateName: session.candidateInfo?.name || "",
     language: isSpanishSpeaker ? "es" : "en",
-    requiredDocTypes: session.onboarding.requiredDocTypes,
-    uploaded: session.onboarding.documents.map((d: any) => ({
+    requiredDocTypes: session.onboarding.requiredDocTypes || [],
+    optionalDocTypes: session.onboarding.optionalDocTypes || [],
+    uploaded: (session.onboarding.documents || []).map((d: any) => ({
       docType: d.docType,
       fileName: d.fileName,
       uploadedAt: d.uploadedAt
@@ -1875,110 +2149,218 @@ app.get("/api/onboarding/session", async (req, res) => {
   });
 });
 
-app.post("/api/onboarding/upload", upload.single("file"), async (req, res) => {
+app.post("/api/onboarding/upload", handleOnboardingFileUpload, async (req, res) => {
   const { token, docType } = req.body;
   const file = req.file;
 
-  if (!token) return res.status(400).json({ error: "Missing token" });
-  if (!file) return res.status(400).json({ error: "Missing file" });
-  if (!docType) return res.status(400).json({ error: "Missing docType" });
+  if (!token) return res.status(400).json({ error: "Missing token", code: "MISSING_TOKEN" });
+  if (!file) return res.status(400).json({ error: "Missing file", code: "MISSING_FILE" });
+  if (!docType) return res.status(400).json({ error: "Missing docType", code: "INVALID_DOC_TYPE" });
 
   if (!storageClient || !ONBOARDING_BUCKET) {
-    return res.status(503).json({ error: "El almacenamiento de documentos no está configurado" });
+    console.error("[Onboarding] Upload rejected: Cloud Storage bucket is not configured");
+    return res.status(503).json({
+      error: "Document storage is currently unavailable. Please try again later.",
+      code: "STORAGE_UNAVAILABLE",
+    });
   }
 
   const session = await getSessionByToken(token);
-  if (!session || !session.onboarding) return res.status(404).json({ error: "Invalid token" });
+  if (!session || !session.onboarding) {
+    return res.status(404).json({ error: "Invalid token", code: "INVALID_TOKEN" });
+  }
 
   const isExpired = new Date(session.onboarding.tokenExpiresAt).getTime() < Date.now();
-  if (isExpired) return res.status(403).json({ error: "Token expired" });
-  if (session.onboarding.status === 'completed') return res.status(403).json({ error: "Onboarding completed" });
-
-  if (!session.onboarding.requiredDocTypes.includes(docType)) {
-    return res.status(400).json({ error: "Invalid docType" });
+  if (isExpired) return res.status(403).json({ error: "Token expired", code: "TOKEN_EXPIRED" });
+  if (session.onboarding.status === 'completed') {
+    return res.status(403).json({ error: "Onboarding completed", code: "ONBOARDING_COMPLETED" });
   }
 
-  const allowedMime = ['image/jpeg', 'image/png', 'image/heic', 'application/pdf'];
-  if (!allowedMime.includes(file.mimetype)) {
-    return res.status(400).json({ error: "Formato no permitido" });
+  const allowedDocTypes = [
+    ...(session.onboarding.requiredDocTypes || []),
+    ...(session.onboarding.optionalDocTypes || []),
+  ];
+  if (!allowedDocTypes.includes(docType)) {
+    return res.status(400).json({ error: "Invalid docType", code: "INVALID_DOC_TYPE" });
   }
+
+  const allowedMime = ['image/jpeg', 'image/png', 'image/heic', 'image/heif', 'application/pdf'];
+  const fileExt = path.extname(file.originalname || "").toLowerCase();
+  const isHeicByExt =
+    (fileExt === '.heic' || fileExt === '.heif') &&
+    (!file.mimetype || file.mimetype === 'application/octet-stream');
+
+  if (!allowedMime.includes(file.mimetype) && !isHeicByExt) {
+    return res.status(400).json({ error: "Unsupported file format", code: "INVALID_FORMAT" });
+  }
+
+  const effectiveContentType = isHeicByExt
+    ? (fileExt === '.heif' ? 'image/heif' : 'image/heic')
+    : file.mimetype;
 
   const filenameSanitizado = file.originalname.replace(/[^a-zA-Z0-9.\-_]/g, '_');
   const storagePath = `onboarding/${session.id}/${docType}/${crypto.randomUUID()}-${filenameSanitizado}`;
 
+  // Step 1: Upload to Cloud Storage (no local disk fallback)
   try {
-    let savedToGcs = false;
-    if (storageClient && ONBOARDING_BUCKET) {
-      try {
-        const bucketFile = storageClient.bucket(ONBOARDING_BUCKET).file(storagePath);
-        await bucketFile.save(file.buffer, {
-          contentType: file.mimetype,
-          resumable: false
-        });
-        savedToGcs = true;
-      } catch (gcsErr: any) {
-        if (gcsErr?.message?.includes('access') || gcsErr?.message?.includes('PERMISSION_DENIED')) {
-          console.warn("[Storage] Sandbox permissions error. Falling back to local storage for upload.");
-        } else {
-          throw gcsErr;
+    const bucketFile = storageClient.bucket(ONBOARDING_BUCKET).file(storagePath);
+    await bucketFile.save(file.buffer, {
+      contentType: effectiveContentType,
+      resumable: false,
+    });
+  } catch (gcsErr: any) {
+    console.error("[Onboarding] Cloud Storage upload failed:", gcsErr);
+    return res.status(503).json({
+      error: "Could not persist document in cloud storage. Please try again.",
+      code: "STORAGE_UNAVAILABLE",
+    });
+  }
+
+  const newDoc = {
+    docType,
+    fileName: file.originalname,
+    storagePath,
+    sizeBytes: file.size,
+    contentType: effectiveContentType,
+    uploadedAt: new Date().toISOString(),
+  };
+
+  // Step 2: Record document atomically via Firestore transaction (or local dev fallback if firestoreClient is null)
+  try {
+    let finalOnboarding: any = null;
+    let replacedStoragePath: string | null = null;
+
+    if (firestoreClient) {
+      const fsClient = firestoreClient;
+      const docRef = fsClient.collection("interviews").doc(session.id);
+
+      const txResult = await fsClient.runTransaction(async (tx) => {
+        const snap = await tx.get(docRef);
+        if (!snap.exists) {
+          const e: any = new Error("Invalid token");
+          e.httpStatus = 404;
+          e.code = "INVALID_TOKEN";
+          throw e;
         }
+        const currentData = snap.data() || {};
+        const currentOnboarding = currentData.onboarding;
+        if (!currentOnboarding || currentOnboarding.token !== token) {
+          const e: any = new Error("Invalid token");
+          e.httpStatus = 404;
+          e.code = "INVALID_TOKEN";
+          throw e;
+        }
+        if (new Date(currentOnboarding.tokenExpiresAt).getTime() < Date.now()) {
+          const e: any = new Error("Token expired");
+          e.httpStatus = 403;
+          e.code = "TOKEN_EXPIRED";
+          throw e;
+        }
+        if (currentOnboarding.status === 'completed') {
+          const e: any = new Error("Onboarding completed");
+          e.httpStatus = 403;
+          e.code = "ONBOARDING_COMPLETED";
+          throw e;
+        }
+
+        const txRequired = Array.isArray(currentOnboarding.requiredDocTypes)
+          ? currentOnboarding.requiredDocTypes
+          : [];
+        const txOptional = Array.isArray(currentOnboarding.optionalDocTypes)
+          ? currentOnboarding.optionalDocTypes
+          : [];
+        if (!txRequired.includes(docType) && !txOptional.includes(docType)) {
+          const e: any = new Error("Invalid docType");
+          e.httpStatus = 400;
+          e.code = "INVALID_DOC_TYPE";
+          throw e;
+        }
+
+        const nextDocs = Array.isArray(currentOnboarding.documents)
+          ? [...currentOnboarding.documents]
+          : [];
+        const docIndex = nextDocs.findIndex((d: any) => d.docType === docType);
+        let oldPath: string | null = null;
+
+        if (docIndex > -1) {
+          oldPath = nextDocs[docIndex]?.storagePath || null;
+          nextDocs[docIndex] = newDoc;
+        } else {
+          nextDocs.push(newDoc);
+        }
+
+        const nextStatus = computeOnboardingStatus(nextDocs, txRequired, false);
+        const nextOnboarding = {
+          ...currentOnboarding,
+          documents: nextDocs,
+          status: nextStatus,
+        };
+
+        tx.update(docRef, { onboarding: nextOnboarding });
+        return { nextOnboarding, oldPath };
+      });
+
+      finalOnboarding = txResult.nextOnboarding;
+      replacedStoragePath = txResult.oldPath;
+    } else {
+      const freshSession = (await getSessionById(session.id)) || session;
+      const currentOnboarding = freshSession.onboarding;
+      const nextDocs = Array.isArray(currentOnboarding.documents)
+        ? [...currentOnboarding.documents]
+        : [];
+      const docIndex = nextDocs.findIndex((d: any) => d.docType === docType);
+      if (docIndex > -1) {
+        replacedStoragePath = nextDocs[docIndex]?.storagePath || null;
+        nextDocs[docIndex] = newDoc;
+      } else {
+        nextDocs.push(newDoc);
       }
+
+      const nextStatus = computeOnboardingStatus(
+        nextDocs,
+        currentOnboarding.requiredDocTypes || [],
+        false
+      );
+      freshSession.onboarding = {
+        ...currentOnboarding,
+        documents: nextDocs,
+        status: nextStatus,
+      };
+      await upsertSession(freshSession);
+      finalOnboarding = freshSession.onboarding;
     }
 
-    if (!savedToGcs) {
-      const fs = require('fs');
-      const path = require('path');
-      const localPath = path.join(process.cwd(), "data", storagePath);
-      fs.mkdirSync(path.dirname(localPath), { recursive: true });
-      fs.writeFileSync(localPath, file.buffer);
-    }
-
-    const docIndex = session.onboarding.documents.findIndex((d: any) => d.docType === docType);
-    const newDoc = {
-      docType,
-      fileName: file.originalname,
-      storagePath,
-      sizeBytes: file.size,
-      contentType: file.mimetype,
-      uploadedAt: new Date().toISOString(),
-      isLocal: !savedToGcs
-    };
-
-    if (docIndex > -1) {
-      const oldDoc = session.onboarding.documents[docIndex];
-      if (storageClient && ONBOARDING_BUCKET) {
-        try { await storageClient.bucket(ONBOARDING_BUCKET).file(oldDoc.storagePath).delete(); } catch(e) {}
-      }
+    // Step 3: Delete replaced GCS file ONLY after the transaction has committed
+    if (replacedStoragePath && replacedStoragePath !== storagePath) {
       try {
-        const fs = require('fs');
-        const path = require('path');
-        fs.unlinkSync(path.join(process.cwd(), "data", oldDoc.storagePath));
-      } catch(e) {}
-      session.onboarding.documents[docIndex] = newDoc;
-    } else {
-      session.onboarding.documents.push(newDoc);
+        await storageClient.bucket(ONBOARDING_BUCKET).file(replacedStoragePath).delete();
+      } catch (delErr) {
+        console.warn("[Onboarding] Failed to delete replaced GCS object:", delErr);
+      }
     }
 
-    if (session.onboarding.documents.length >= session.onboarding.requiredDocTypes.length) {
-      session.onboarding.status = 'submitted';
-    } else {
-      session.onboarding.status = 'in_progress';
-    }
-
-    await upsertSession(session);
-
-    res.json({
+    return res.json({
       success: true,
-      status: session.onboarding.status,
-      uploaded: session.onboarding.documents.map((d: any) => ({
+      status: finalOnboarding.status,
+      uploaded: (finalOnboarding.documents || []).map((d: any) => ({
         docType: d.docType,
         fileName: d.fileName,
-        uploadedAt: d.uploadedAt
-      }))
+        uploadedAt: d.uploadedAt,
+      })),
     });
-  } catch (err) {
-    console.error("Upload error", err);
-    res.status(500).json({ error: "Upload failed" });
+  } catch (err: any) {
+    // Transaction/persistence failed: clean up the newly uploaded GCS object
+    try {
+      await storageClient.bucket(ONBOARDING_BUCKET).file(storagePath).delete();
+    } catch (cleanupErr) {
+      console.warn("[Onboarding] Failed to clean up orphaned GCS object:", cleanupErr);
+    }
+
+    if (err?.httpStatus) {
+      return res.status(err.httpStatus).json({ error: err.message, code: err.code || "UPLOAD_ERROR" });
+    }
+    console.error("[Onboarding] Upload transaction error:", err);
+    return res.status(500).json({ error: "Failed to save document metadata", code: "UPLOAD_ERROR" });
   }
 });
 

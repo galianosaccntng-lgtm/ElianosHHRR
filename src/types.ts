@@ -80,6 +80,7 @@ export interface OnboardingState {
   invitedAt?: string;
   documents: OnboardingDoc[];
   requiredDocTypes: string[];
+  optionalDocTypes?: string[];
 }
 
 export interface LiveInterviewBlockStatus {

@@ -1066,10 +1066,22 @@ ${t.copyContactStatus} ${effectiveStatusLabel}`;
   });
 
   const [isOnboardingActionLoading, setIsOnboardingActionLoading] = useState(false);
-  const [onboardingMessage, setOnboardingMessage] = useState<{type: 'success'|'warning', text: string} | null>(null);
+  const [onboardingCopiedSessionId, setOnboardingCopiedSessionId] = useState<string | null>(null);
+  const [onboardingMessage, setOnboardingMessage] = useState<{
+    sessionId: string;
+    type: 'success' | 'warning' | 'error';
+    text: string;
+  } | null>(null);
+  const onboardingLinkInputRef = useRef<HTMLInputElement | null>(null);
+
+  const getOnboardingDocLabel = (docType: string) => {
+    const labels = t.onboardingDocLabels as Record<string, string>;
+    return labels[docType] || docType.replace(/_/g, ' ');
+  };
 
   const handleOnboardingAction = async (actionUrl: string, method: string = 'POST') => {
-    if (!adminToken) return;
+    if (!adminToken || !selectedSessionId) return;
+    const targetSessionId = selectedSessionId;
     setIsOnboardingActionLoading(true);
     setOnboardingMessage(null);
     try {
@@ -1082,20 +1094,154 @@ ${t.copyContactStatus} ${effectiveStatusLabel}`;
       if (res.ok) {
         const data = await res.json();
         await fetchServerSessions();
+        const session = sessions.find(s => s.id === targetSessionId);
+
         if (data.onboarding && (actionUrl.includes('/invite') || actionUrl.includes('/renew'))) {
-          const session = sessions.find(s => s.id === selectedSessionId) || { candidateInfo: { email: 'el candidato' } };
+          const emailTarget = session?.candidateInfo?.email || t.notRegistered;
           if (data.emailSent) {
-            setOnboardingMessage({ type: 'success', text: `Correo enviado a ${session.candidateInfo.email}` });
+            setOnboardingMessage({
+              sessionId: targetSessionId,
+              type: 'success',
+              text: t.onboardingEmailSent(emailTarget),
+            });
+          } else if (data.emailSkippedReason === 'non_production') {
+            setOnboardingMessage({
+              sessionId: targetSessionId,
+              type: 'warning',
+              text: t.onboardingEmailSkippedNonProd,
+            });
+          } else if (data.emailSkippedReason === 'no_email') {
+            setOnboardingMessage({
+              sessionId: targetSessionId,
+              type: 'warning',
+              text: t.onboardingEmailNoAddress,
+            });
           } else {
-            setOnboardingMessage({ type: 'warning', text: 'Enlace generado, pero el correo no pudo enviarse — revisa la configuración de correo' });
+            setOnboardingMessage({
+              sessionId: targetSessionId,
+              type: 'warning',
+              text: t.onboardingEmailFailed,
+            });
+          }
+        } else if (data.onboarding && actionUrl.includes('/send-sms')) {
+          const phoneTarget = session?.candidateInfo?.phone || t.notRegistered;
+          if (data.smsSent) {
+            setOnboardingMessage({
+              sessionId: targetSessionId,
+              type: 'success',
+              text: t.onboardingSmsSent(phoneTarget),
+            });
+          } else if (data.smsSkippedReason === 'non_production') {
+            setOnboardingMessage({
+              sessionId: targetSessionId,
+              type: 'warning',
+              text: t.onboardingSmsSkippedNonProd,
+            });
+          } else if (data.smsSkippedReason === 'no_phone') {
+            setOnboardingMessage({
+              sessionId: targetSessionId,
+              type: 'warning',
+              text: t.onboardingSmsNoPhone,
+            });
+          } else {
+            setOnboardingMessage({
+              sessionId: targetSessionId,
+              type: 'warning',
+              text: t.onboardingSmsFailed,
+            });
           }
         }
       } else {
-        const err = await res.json();
-        alert(err.error || "An error occurred");
+        const err = await res.json().catch(() => ({}));
+        setOnboardingMessage({
+          sessionId: targetSessionId,
+          type: 'error',
+          text: err.error || t.onboardingActionError,
+        });
       }
-    } catch (e) {
-      alert("Network error");
+    } catch {
+      setOnboardingMessage({
+        sessionId: targetSessionId,
+        type: 'error',
+        text: t.onboardingNetworkError,
+      });
+    } finally {
+      setIsOnboardingActionLoading(false);
+    }
+  };
+
+  const handleOnboardingCopyLink = async (sessionId: string) => {
+    if (!adminToken) return;
+    setIsOnboardingActionLoading(true);
+    setOnboardingMessage(null);
+    try {
+      const res = await fetch(`/api/admin/sessions/${sessionId}/onboarding/link`, {
+        method: 'POST',
+        headers: {
+          'x-admin-passcode': adminToken,
+        },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        setOnboardingMessage({
+          sessionId,
+          type: 'error',
+          text: err.error || t.onboardingActionError,
+        });
+        return;
+      }
+
+      const data = await res.json();
+      await fetchServerSessions();
+
+      const token = data?.onboarding?.token;
+      if (!token) {
+        setOnboardingMessage({
+          sessionId,
+          type: 'error',
+          text: t.onboardingActionError,
+        });
+        return;
+      }
+
+      const link = `${window.location.origin}/onboarding?token=${token}`;
+      let copied = false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(link);
+          copied = true;
+        }
+      } catch {
+        copied = false;
+      }
+
+      if (copied) {
+        setOnboardingCopiedSessionId(sessionId);
+        setTimeout(() => {
+          setOnboardingCopiedSessionId((curr) => (curr === sessionId ? null : curr));
+        }, 2500);
+        setOnboardingMessage({
+          sessionId,
+          type: 'success',
+          text: t.onboardingLinkCopied,
+        });
+      } else {
+        setOnboardingMessage({
+          sessionId,
+          type: 'warning',
+          text: t.onboardingLinkReadyManualCopy,
+        });
+        setTimeout(() => {
+          onboardingLinkInputRef.current?.focus();
+          onboardingLinkInputRef.current?.select();
+        }, 50);
+      }
+    } catch {
+      setOnboardingMessage({
+        sessionId,
+        type: 'error',
+        text: t.onboardingNetworkError,
+      });
     } finally {
       setIsOnboardingActionLoading(false);
     }
@@ -1103,20 +1249,29 @@ ${t.copyContactStatus} ${effectiveStatusLabel}`;
 
   const handleOnboardingDownload = async (docType: string) => {
     if (!adminToken || !selectedSessionId) return;
+    const targetSessionId = selectedSessionId;
     setIsOnboardingActionLoading(true);
     try {
-      const res = await fetch(`/api/admin/sessions/${selectedSessionId}/onboarding/doc/${docType}/url`, {
+      const res = await fetch(`/api/admin/sessions/${targetSessionId}/onboarding/doc/${docType}/url`, {
         headers: { 'x-admin-passcode': adminToken },
       });
       if (res.ok) {
         const { url } = await res.json();
-        window.open(url, '_blank');
+        window.open(url, '_blank', 'noopener,noreferrer');
       } else {
-        const err = await res.json();
-        alert(err.error || "Could not generate download link");
+        const err = await res.json().catch(() => ({}));
+        setOnboardingMessage({
+          sessionId: targetSessionId,
+          type: 'error',
+          text: err.error || t.onboardingDownloadError,
+        });
       }
-    } catch (e) {
-      alert("Network error");
+    } catch {
+      setOnboardingMessage({
+        sessionId: targetSessionId,
+        type: 'error',
+        text: t.onboardingNetworkError,
+      });
     } finally {
       setIsOnboardingActionLoading(false);
     }
@@ -2698,150 +2853,283 @@ ${t.copyContactStatus} ${effectiveStatusLabel}`;
               )}
 
               {/* Tab 5: Onboarding View */}
-              {activeTab === 'onboarding' && (
-                <div className="space-y-6">
-                  <div className="bg-white border border-[#E8DFD8] rounded-2xl p-6 md:p-8 shadow-xs">
-                    <div className="flex items-center justify-between mb-6 pb-4 border-b border-[#E8DFD8]">
-                      <div>
-                        <h3 className="text-xl font-serif text-[#4B2C20] flex items-center gap-2">
-                          <ShieldCheck className="w-6 h-6 text-[#D4A373]" />
-                          {t.tabOnboarding}
-                        </h3>
-                        {selectedSession.onboarding && (
-                          <div className="mt-2 flex items-center gap-2">
-                            <span className="text-xs uppercase tracking-widest font-bold text-neutral-500">
-                              {t.onboardingStatusLabel}
-                            </span>
-                            <span className={clsx(
-                              "text-[10px] uppercase font-bold tracking-widest px-2 py-0.5 rounded-md",
-                              selectedSession.onboarding.status === 'completed' ? "bg-emerald-100 text-emerald-800" :
-                              selectedSession.onboarding.status === 'submitted' ? "bg-blue-100 text-blue-800" :
-                              selectedSession.onboarding.status === 'in_progress' ? "bg-amber-100 text-amber-800" :
-                              "bg-neutral-100 text-neutral-800"
-                            )}>
-                              {selectedSession.onboarding.status === 'invited' ? t.onboardingStatusInvited :
-                               selectedSession.onboarding.status === 'in_progress' ? t.onboardingStatusInProgress :
-                               selectedSession.onboarding.status === 'submitted' ? t.onboardingStatusSubmitted :
-                               t.onboardingStatusCompleted}
-                            </span>
+              {activeTab === 'onboarding' && (() => {
+                const onboarding = selectedSession.onboarding;
+                const isCompleted = onboarding?.status === 'completed';
+                const hasStarted = Boolean(onboarding && onboarding.status !== 'not_started');
+                const activeOnboardingMessage =
+                  onboardingMessage && onboardingMessage.sessionId === selectedSession.id
+                    ? onboardingMessage
+                    : null;
+                const onboardingLink =
+                  onboarding?.token
+                    ? `${window.location.origin}/onboarding?token=${onboarding.token}`
+                    : '';
+                const requiredDocs = onboarding?.requiredDocTypes || [];
+                const optionalDocs = onboarding?.optionalDocTypes || [];
+                const knownDocTypes = new Set([...requiredDocs, ...optionalDocs]);
+                const extraUploadedDocs = (onboarding?.documents || [])
+                  .map((d) => d.docType)
+                  .filter((dt) => !knownDocTypes.has(dt));
+
+                const renderAdminDocRow = (docType: string) => {
+                  const doc = onboarding?.documents.find((d) => d.docType === docType);
+                  return (
+                    <div
+                      key={docType}
+                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-[#FAF7F2] border border-[#E8DFD8] rounded-xl"
+                    >
+                      <div className="flex items-center gap-3 min-w-0">
+                        {doc ? (
+                          <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                        ) : (
+                          <Clock className="w-5 h-5 text-amber-500 shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <p className="font-medium text-[#4B2C20]">{getOnboardingDocLabel(docType)}</p>
+                          <p className="text-xs text-[#4B2C20]/60 truncate">
+                            {doc ? `${t.onboardingDocUploaded}: ${doc.fileName}` : t.onboardingDocPending}
+                          </p>
+                        </div>
+                      </div>
+                      {doc && (
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            onClick={() => handleOnboardingDownload(docType)}
+                            disabled={isOnboardingActionLoading}
+                            className="px-3 py-1.5 bg-[#4B2C20] text-[#FAF7F2] rounded-lg text-xs font-bold hover:bg-[#3E2723] transition-colors shadow-xs disabled:opacity-50"
+                          >
+                            {t.onboardingDownloadBtn}
+                          </button>
+                          <button
+                            onClick={() => {
+                              if (confirm(t.onboardingConfirmDeleteDoc)) {
+                                handleOnboardingAction(
+                                  `/api/admin/sessions/${selectedSession.id}/onboarding/doc/${docType}`,
+                                  'DELETE'
+                                );
+                              }
+                            }}
+                            disabled={isOnboardingActionLoading}
+                            className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg transition-colors border border-transparent hover:border-red-200 disabled:opacity-50"
+                            title={t.onboardingDeleteDocBtnTitle}
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                };
+
+                return (
+                  <div className="space-y-6">
+                    <div className="bg-white border border-[#E8DFD8] rounded-2xl p-6 md:p-8 shadow-xs">
+                      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 mb-6 pb-4 border-b border-[#E8DFD8]">
+                        <div>
+                          <h3 className="text-xl font-serif text-[#4B2C20] flex items-center gap-2">
+                            <ShieldCheck className="w-6 h-6 text-[#D4A373]" />
+                            {t.tabOnboarding}
+                          </h3>
+                          {onboarding && onboarding.status !== 'not_started' && (
+                            <div className="mt-2 flex items-center gap-2">
+                              <span className="text-xs uppercase tracking-widest font-bold text-neutral-500">
+                                {t.onboardingStatusLabel}
+                              </span>
+                              <span
+                                className={clsx(
+                                  'text-[10px] uppercase font-bold tracking-widest px-2 py-0.5 rounded-md',
+                                  onboarding.status === 'completed'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : onboarding.status === 'submitted'
+                                      ? 'bg-blue-100 text-blue-800'
+                                      : onboarding.status === 'in_progress'
+                                        ? 'bg-amber-100 text-amber-800'
+                                        : 'bg-neutral-100 text-neutral-800'
+                                )}
+                              >
+                                {onboarding.status === 'invited'
+                                  ? t.onboardingStatusInvited
+                                  : onboarding.status === 'in_progress'
+                                    ? t.onboardingStatusInProgress
+                                    : onboarding.status === 'submitted'
+                                      ? t.onboardingStatusSubmitted
+                                      : t.onboardingStatusCompleted}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        {!isCompleted && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              onClick={() =>
+                                handleOnboardingAction(
+                                  `/api/admin/sessions/${selectedSession.id}/onboarding/invite`
+                                )
+                              }
+                              disabled={isOnboardingActionLoading}
+                              className="flex items-center gap-1.5 px-3.5 py-2 bg-[#4B2C20] text-[#FAF7F2] rounded-xl text-xs font-bold uppercase tracking-wider hover:bg-[#3E2723] transition-colors shadow-xs disabled:opacity-50"
+                            >
+                              {isOnboardingActionLoading ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Mail className="w-3.5 h-3.5 text-[#D4A373]" />
+                              )}
+                              {t.onboardingSendEmailBtn}
+                            </button>
+
+                            <button
+                              onClick={() =>
+                                handleOnboardingAction(
+                                  `/api/admin/sessions/${selectedSession.id}/onboarding/send-sms`
+                                )
+                              }
+                              disabled={isOnboardingActionLoading}
+                              className="flex items-center gap-1.5 px-3.5 py-2 bg-[#4B2C20] text-[#FAF7F2] rounded-xl text-xs font-bold uppercase tracking-wider hover:bg-[#3E2723] transition-colors shadow-xs disabled:opacity-50"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5 text-[#D4A373]" />
+                              {t.onboardingSendSmsBtn}
+                            </button>
+
+                            <button
+                              onClick={() => handleOnboardingCopyLink(selectedSession.id)}
+                              disabled={isOnboardingActionLoading}
+                              className="flex items-center gap-1.5 px-3.5 py-2 border border-[#E8DFD8] text-[#4B2C20] hover:bg-[#FAF7F2] rounded-xl text-xs font-bold uppercase tracking-wider transition-colors disabled:opacity-50"
+                            >
+                              {onboardingCopiedSessionId === selectedSession.id ? (
+                                <>
+                                  <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                  {t.onboardingLinkCopied}
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="w-3.5 h-3.5" />
+                                  {t.onboardingCopyLinkBtn}
+                                </>
+                              )}
+                            </button>
+
+                            {hasStarted && (
+                              <button
+                                onClick={() =>
+                                  handleOnboardingAction(
+                                    `/api/admin/sessions/${selectedSession.id}/onboarding/complete`
+                                  )
+                                }
+                                disabled={isOnboardingActionLoading}
+                                className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-700 text-white hover:bg-emerald-800 rounded-xl text-xs font-bold uppercase tracking-wider transition-colors shadow-xs disabled:opacity-50"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                {t.onboardingCompleteBtn}
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>
-                      
-                      {!selectedSession.onboarding || selectedSession.onboarding.status === 'not_started' ? (
-                        <button
-                          onClick={() => handleOnboardingAction(`/api/admin/sessions/${selectedSession.id}/onboarding/invite`)}
-                          disabled={isOnboardingActionLoading}
-                          className="flex items-center gap-2 px-4 py-2 bg-[#4B2C20] text-[#FAF7F2] rounded-xl text-xs font-bold uppercase tracking-wider hover:bg-[#3E2723] transition-colors shadow-xs disabled:opacity-50"
-                        >
-                          {isOnboardingActionLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Mail className="w-4 h-4 text-[#D4A373]" />}
-                          {isOnboardingActionLoading ? t.onboardingInitiatingBtn : t.onboardingInitiateBtn}
-                        </button>
-                      ) : (
-                        <div className="flex items-center gap-3">
-                          {selectedSession.onboarding.status !== 'completed' && (
-                            <button
-                              onClick={() => handleOnboardingAction(`/api/admin/sessions/${selectedSession.id}/onboarding/renew`)}
-                              disabled={isOnboardingActionLoading}
-                              className="flex items-center gap-1.5 px-3 py-1.5 border border-[#E8DFD8] text-[#4B2C20] hover:bg-[#FAF7F2] rounded-lg text-[11px] font-bold uppercase tracking-wider transition-colors disabled:opacity-50"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" />
-                              {t.onboardingRenewBtn}
-                            </button>
+
+                      {activeOnboardingMessage && (
+                        <div
+                          className={clsx(
+                            'mb-6 p-4 rounded-xl flex gap-3 text-sm',
+                            activeOnboardingMessage.type === 'success'
+                              ? 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+                              : activeOnboardingMessage.type === 'error'
+                                ? 'bg-red-50 border border-red-200 text-red-900'
+                                : 'bg-amber-50 border border-amber-200 text-amber-900'
                           )}
-                          {selectedSession.onboarding.status !== 'completed' && (
-                            <button
-                              onClick={() => handleOnboardingAction(`/api/admin/sessions/${selectedSession.id}/onboarding/complete`)}
-                              disabled={isOnboardingActionLoading}
-                              className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-700 text-white hover:bg-emerald-800 rounded-lg text-[11px] font-bold uppercase tracking-wider transition-colors shadow-xs disabled:opacity-50"
-                            >
-                              <CheckCircle2 className="w-3.5 h-3.5" />
-                              {t.onboardingCompleteBtn}
-                            </button>
+                        >
+                          {activeOnboardingMessage.type === 'success' ? (
+                            <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" />
+                          ) : (
+                            <AlertCircle
+                              className={clsx(
+                                'w-5 h-5 shrink-0',
+                                activeOnboardingMessage.type === 'error' ? 'text-red-600' : 'text-amber-600'
+                              )}
+                            />
+                          )}
+                          <p>{activeOnboardingMessage.text}</p>
+                        </div>
+                      )}
+
+                      {!isCompleted && onboardingLink && (
+                        <div className="mb-6 p-4 bg-[#FAF7F2] border border-[#E8DFD8] rounded-xl space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <span className="font-bold uppercase tracking-wider text-[#4B2C20]/70">
+                              {t.onboardingLinkLabel}
+                            </span>
+                            {onboarding?.tokenExpiresAt && (
+                              <span className="text-[#4B2C20]/60">
+                                {t.onboardingLinkExpiresLabel}{' '}
+                                {new Date(onboarding.tokenExpiresAt).toLocaleString(t.localeCode, {
+                                  dateStyle: 'medium',
+                                  timeStyle: 'short',
+                                })}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <input
+                              ref={onboardingLinkInputRef}
+                              type="text"
+                              readOnly
+                              value={onboardingLink}
+                              onClick={(e) => e.currentTarget.select()}
+                              className="w-full px-3 py-2 text-xs font-mono bg-white border border-[#E8DFD8] rounded-lg text-[#4B2C20] focus:outline-none focus:ring-2 focus:ring-[#D4A373]/40"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {hasStarted && onboarding && (
+                        <div className="space-y-6">
+                          <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex gap-3 text-sm text-amber-900">
+                            <AlertCircle className="w-5 h-5 text-amber-700 shrink-0" />
+                            <p>{t.onboardingPIIWarning}</p>
+                          </div>
+
+                          <div className="space-y-3">
+                            <h4 className="text-xs font-bold uppercase tracking-widest text-[#4B2C20]/60">
+                              {t.onboardingRequiredSection}
+                            </h4>
+                            {requiredDocs.map(renderAdminDocRow)}
+                          </div>
+
+                          {(optionalDocs.length > 0 || extraUploadedDocs.length > 0) && (
+                            <div className="space-y-3 pt-2">
+                              <h4 className="text-xs font-bold uppercase tracking-widest text-[#4B2C20]/60">
+                                {t.onboardingOptionalSection}
+                              </h4>
+                              {[...optionalDocs, ...extraUploadedDocs].map(renderAdminDocRow)}
+                            </div>
+                          )}
+
+                          {onboarding.documents.length > 0 && (
+                            <div className="pt-6 border-t border-[#E8DFD8] flex justify-end">
+                              <button
+                                onClick={() => {
+                                  if (confirm(t.onboardingConfirmDeleteAll)) {
+                                    handleOnboardingAction(
+                                      `/api/admin/sessions/${selectedSession.id}/onboarding/all`,
+                                      'DELETE'
+                                    );
+                                  }
+                                }}
+                                disabled={isOnboardingActionLoading}
+                                className="flex items-center gap-2 px-4 py-2 text-xs font-bold uppercase tracking-wider text-red-700 hover:bg-red-50 rounded-xl transition-colors border border-red-200 disabled:opacity-50"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                                {t.onboardingDeleteAllBtn}
+                              </button>
+                            </div>
                           )}
                         </div>
                       )}
                     </div>
-
-                    {onboardingMessage && (
-                      <div className={clsx("mb-6 p-4 rounded-xl flex gap-3 text-sm", 
-                        onboardingMessage.type === 'success' ? "bg-emerald-50 border border-emerald-200 text-emerald-900" : "bg-amber-50 border border-amber-200 text-amber-900"
-                      )}>
-                        {onboardingMessage.type === 'success' ? <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0" /> : <AlertCircle className="w-5 h-5 text-amber-600 shrink-0" />}
-                        <p>{onboardingMessage.text}</p>
-                      </div>
-                    )}
-
-                    {selectedSession.onboarding && selectedSession.onboarding.status !== 'not_started' && (
-                      <div className="space-y-6">
-                        <div className="bg-amber-50 border border-amber-200 rounded-xl p-4 flex gap-3 text-sm text-amber-900">
-                          <AlertCircle className="w-5 h-5 text-amber-700 shrink-0" />
-                          <p>{t.onboardingPIIWarning}</p>
-                        </div>
-                        
-                        <div className="space-y-3">
-                          {selectedSession.onboarding.requiredDocTypes.map((docType) => {
-                            const doc = selectedSession.onboarding?.documents.find(d => d.docType === docType);
-                            return (
-                              <div key={docType} className="flex items-center justify-between p-4 bg-[#FAF7F2] border border-[#E8DFD8] rounded-xl">
-                                <div className="flex items-center gap-3">
-                                  {doc ? <CheckCircle2 className="w-5 h-5 text-emerald-600" /> : <Clock className="w-5 h-5 text-amber-500" />}
-                                  <div>
-                                    <p className="font-medium text-[#4B2C20]">{docType.replace('_', ' ').toUpperCase()}</p>
-                                    <p className="text-xs text-[#4B2C20]/60">
-                                      {doc ? `${t.onboardingDocUploaded}: ${doc.fileName}` : t.onboardingDocPending}
-                                    </p>
-                                  </div>
-                                </div>
-                                {doc && (
-                                  <div className="flex items-center gap-2">
-                                    <button
-                                      onClick={() => handleOnboardingDownload(docType)}
-                                      disabled={isOnboardingActionLoading}
-                                      className="px-3 py-1.5 bg-[#4B2C20] text-[#FAF7F2] rounded-lg text-xs font-bold hover:bg-[#3E2723] transition-colors shadow-xs disabled:opacity-50"
-                                    >
-                                      Descargar
-                                    </button>
-                                    <button
-                                      onClick={() => {
-                                        if (confirm('¿Eliminar este documento?')) {
-                                          handleOnboardingAction(`/api/admin/sessions/${selectedSession.id}/onboarding/doc/${docType}`, 'DELETE');
-                                        }
-                                      }}
-                                      disabled={isOnboardingActionLoading}
-                                      className="p-1.5 text-red-600 hover:bg-red-50 rounded-lg transition-colors border border-transparent hover:border-red-200 disabled:opacity-50"
-                                      title="Eliminar documento"
-                                    >
-                                      <Trash2 className="w-4 h-4" />
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })}
-                        </div>
-
-                        {selectedSession.onboarding.documents.length > 0 && (
-                          <div className="pt-6 border-t border-[#E8DFD8] flex justify-end">
-                            <button
-                              onClick={() => {
-                                if (confirm(t.onboardingConfirmDeleteAll)) {
-                                  handleOnboardingAction(`/api/admin/sessions/${selectedSession.id}/onboarding/all`, 'DELETE');
-                                }
-                              }}
-                              disabled={isOnboardingActionLoading}
-                              className="flex items-center gap-2 px-4 py-2 text-xs font-bold uppercase tracking-wider text-red-700 hover:bg-red-50 rounded-xl transition-colors border border-red-200 disabled:opacity-50"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                              {t.onboardingDeleteAllBtn}
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                    )}
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Tab 4: Transcript View */}
               {activeTab === 'transcript' && (
