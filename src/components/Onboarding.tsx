@@ -26,12 +26,12 @@ interface DocMetadata {
 const DOC_METADATA: Record<string, DocMetadata> = {
   i9_document_1: {
     label: {
-      en: 'Form I-9 document (your choice)',
-      es: 'Documento para el Formulario I-9 (tú eliges)',
+      en: 'Proof of identity and work authorization (Form I-9)',
+      es: 'Prueba de identidad y autorización de trabajo (Formulario I-9)',
     },
     help: {
-      en: 'You choose: ONE document from List A, or ONE from List B plus ONE from List C. Bring the originals on your first day.',
-      es: 'Tú eliges: UN documento de la Lista A, o UNO de la Lista B más UNO de la Lista C. Trae los originales tu primer día.',
+      en: "You choose which documents to present. Option 1: ONE document from List A (for example, U.S. passport or Permanent Resident Card). Option 2: ONE from List B (for example, driver's license or state ID) plus ONE from List C (for example, birth certificate or unrestricted Social Security card). These are only examples; see the full list. Bring the originals on your first day.",
+      es: 'Tú eliges qué documentos presentar. Opción 1: UN documento de la Lista A (por ejemplo, pasaporte de EE. UU. o tarjeta de residente permanente). Opción 2: UNO de la Lista B (por ejemplo, licencia de conducir o identificación estatal) más UNO de la Lista C (por ejemplo, acta de nacimiento o tarjeta de Seguro Social sin restricciones). Son solo ejemplos; consulta la lista completa. Trae los originales tu primer día.',
     },
     linkUrl: 'https://www.uscis.gov/i-9-central/form-i-9-acceptable-documents',
     linkText: {
@@ -41,8 +41,18 @@ const DOC_METADATA: Record<string, DocMetadata> = {
   },
   i9_document_2: {
     label: {
-      en: 'Second I-9 document (only if you chose List B + C)',
-      es: 'Segundo documento I-9 (solo si elegiste Lista B + C)',
+      en: 'Second I-9 document (needed if your first one is from List B or List C)',
+      es: 'Segundo documento I-9 (necesario si el primero es de la Lista B o C)',
+    },
+  },
+  ssn_card: {
+    label: {
+      en: 'Social Security card (optional, for payroll only)',
+      es: 'Tarjeta de Seguro Social (opcional, solo para nómina)',
+    },
+    help: {
+      en: 'Used only to confirm your name and number for payroll and tax forms. It is not required for Form I-9. Skip it if you already uploaded it.',
+      es: 'Se usa solo para confirmar tu nombre y número para nómina e impuestos. No es obligatoria para el Formulario I-9. Omítela si ya la subiste.',
     },
   },
   w4_form: {

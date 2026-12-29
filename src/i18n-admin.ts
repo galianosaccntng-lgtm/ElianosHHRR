@@ -391,8 +391,9 @@ export const adminI18n = {
     onboardingDownloadError: 'No se pudo generar el enlace de descarga.',
     onboardingNetworkError: 'Error de conexión. Intenta nuevamente.',
     onboardingDocLabels: {
-      i9_document_1: 'Documento para el Formulario I-9 (tú eliges)',
-      i9_document_2: 'Segundo documento I-9 (solo si elegiste Lista B + C)',
+      i9_document_1: 'Prueba de identidad y autorización de trabajo (Formulario I-9)',
+      i9_document_2: 'Segundo documento I-9 (necesario si el primero es de la Lista B o C)',
+      ssn_card: 'Tarjeta de Seguro Social (opcional, solo para nómina)',
       w4_form: 'Formulario W-4 firmado',
       age_proof: 'Prueba de edad (solo menores de 18)',
       direct_deposit: 'Depósito directo (opcional)',
@@ -891,8 +892,9 @@ export const adminI18n = {
     onboardingDownloadError: 'Could not generate download link.',
     onboardingNetworkError: 'Network error. Please try again.',
     onboardingDocLabels: {
-      i9_document_1: 'Form I-9 document (your choice)',
-      i9_document_2: 'Second I-9 document (only if you chose List B + C)',
+      i9_document_1: 'Proof of identity and work authorization (Form I-9)',
+      i9_document_2: 'Second I-9 document (needed if your first one is from List B or List C)',
+      ssn_card: 'Social Security card (optional, for payroll only)',
       w4_form: 'Signed Form W-4',
       age_proof: 'Proof of age (only if under 18)',
       direct_deposit: 'Direct deposit form (optional)',

@@ -1608,7 +1608,7 @@ ${(messages || []).map((m: any) => `[${(m.role || "USER").toUpperCase()}]: ${m.p
 });
 
 const REQUIRED_DOC_TYPES = ['i9_document_1', 'w4_form'];
-const OPTIONAL_DOC_TYPES = ['i9_document_2', 'age_proof', 'direct_deposit', 'emergency_contact'];
+const OPTIONAL_DOC_TYPES = ['i9_document_2', 'ssn_card', 'age_proof', 'direct_deposit', 'emergency_contact'];
 
 function isProductionService(): boolean {
   return process.env.K_SERVICE === 'ellianos-coffee-hiring-portal';
