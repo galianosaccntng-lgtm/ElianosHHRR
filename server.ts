@@ -19,8 +19,8 @@ const MAIL_FROM = `"Ellianos Coffee" <${process.env.EMAIL_USER}>`;
 const app = express();
 app.set("trust proxy", true);
 
-// Protect endpoints with payload size limits
-app.use(express.json({ limit: "1mb" }));
+// Protect endpoints with payload size limits (allow up to 25mb for base64 live interview audio chunks)
+app.use(express.json({ limit: "25mb" }));
 
 const PORT = Number(process.env.PORT) || 3000;
 const ADMIN_PASSCODE = (process.env.ADMIN_PASSCODE || "ellianos2024").trim();
@@ -129,6 +129,7 @@ try {
 function handleFirestoreError(context: string, e: any) {
   if (e?.code === 7 || e?.message?.includes('PERMISSION_DENIED')) {
     console.warn(`[Storage] ${context}: Permission denied (Firestore API not enabled or configured). Falling back to local storage.`);
+    firestoreClient = null;
   } else {
     console.warn(`[Storage] ${context}:`, e.message || e);
   }
@@ -210,6 +211,22 @@ async function getStoredSessions(): Promise<any[]> {
     }
   }
   return getLocalSessions();
+}
+
+async function getSessionById(id: string): Promise<any | null> {
+  if (!id) return null;
+  if (firestoreClient) {
+    try {
+      const docSnap = await firestoreClient.collection("interviews").doc(id).get();
+      if (docSnap.exists) {
+        return docSnap.data();
+      }
+    } catch (fsErr) {
+      handleFirestoreError(`Firestore getSessionById(${id}) error`, fsErr);
+    }
+  }
+  const sessions = getLocalSessions();
+  return sessions.find((s: any) => s.id === id) || null;
 }
 
 function sanitizeSessionMessages(messages: any[]): any[] {
@@ -519,6 +536,10 @@ async function generateContentWithInfiniteResilience(request: any) {
       const errorMsg = error?.message || error?.status || "API Error";
       console.log(`[AI Engine] Model ${model} unavailable (${errorMsg}). Trying next fallback...`);
       
+      if (typeof errorMsg === "string" && errorMsg.includes("exceeded its monthly spending cap")) {
+        break;
+      }
+
       const retryDelayStr = error?.error?.details?.find?.((d: any) => d?.retryDelay)?.retryDelay || error?.details?.[0]?.retryDelay;
       if (retryDelayStr && typeof retryDelayStr === "string") {
         const seconds = parseInt(retryDelayStr.replace(/[^0-9]/g, ""), 10);
@@ -532,6 +553,22 @@ async function generateContentWithInfiniteResilience(request: any) {
   }
 
   throw lastError || new Error(`AI Engine Quota Exceeded`);
+}
+
+function formatGeminiError(error: any, lang: string = "es"): string {
+  const raw = String(error?.message || error || "");
+  const isEn = lang === "en";
+  if (raw.includes("exceeded its monthly spending cap")) {
+    return isEn
+      ? "Gemini API monthly spending cap reached for this project (HTTP 429). Please increase your spend cap at https://ai.studio/spend or update GEMINI_API_KEY."
+      : "Se alcanzó el límite de gasto mensual de Gemini API en este proyecto (HTTP 429). Por favor aumenta el límite en https://ai.studio/spend o actualiza la clave GEMINI_API_KEY.";
+  }
+  if (raw.includes("RESOURCE_EXHAUSTED") || raw.includes("429") || raw.includes("Quota Exceeded")) {
+    return isEn
+      ? "Gemini API quota exceeded (HTTP 429). Please wait a moment or check your project quota at https://ai.studio/spend."
+      : "Cuota de Gemini API agotada temporalmente (HTTP 429). Espera unos segundos o verifica tu cuota en https://ai.studio/spend.";
+  }
+  return raw || (isEn ? "An error occurred while communicating with the AI service." : "Ocurrió un error al comunicarse con el servicio de IA.");
 }
 
 function formatGuideAsPlainText(guide: SecondInterviewGuide, lang: string = 'en'): string {
@@ -1615,17 +1652,7 @@ app.post("/api/admin/sessions/:id/onboarding/invite", adminOnboardingLimiter, as
   if (!verifyAdminAccess(authHeader, res)) return;
 
   const { id } = req.params;
-  let session: any = null;
-  if (firestoreClient) {
-    const docSnap = await firestoreClient.collection("interviews").doc(id).get();
-    if (docSnap.exists) {
-      session = docSnap.data();
-    }
-  }
-  if (!session) {
-    const sessions = getLocalSessions();
-    session = sessions.find((s) => s.id === id);
-  }
+  const session = await getSessionById(id);
   if (!session) return res.status(404).json({ error: "Session not found" });
 
   const token = crypto.randomUUID() + crypto.randomBytes(32).toString('base64url');
@@ -3048,8 +3075,7 @@ app.post("/api/admin/sessions/:id/live-interview/analyze", liveInterviewAnalyzeL
   const effectiveLang = uiLanguage || 'en';
   const langName = effectiveLang === 'en' ? 'English' : 'Spanish';
   
-  const sessions = await getStoredSessions();
-  const session = sessions.find((s) => s.id === id);
+  const session = await getSessionById(id);
   if (!session) return res.status(404).json({ error: "Session not found" });
 
   if (!session.secondInterviewGuide) {
@@ -3076,11 +3102,13 @@ app.post("/api/admin/sessions/:id/live-interview/analyze", liveInterviewAnalyzeL
 
   try {
     const audioBuffer = Buffer.from(audioData.split(',')[1] || audioData, 'base64');
+    const cleanMimeType = (mimeType || "audio/webm").split(";")[0].trim() || "audio/webm";
     
     const currentBlockStatus = session.liveInterview?.blockStatus || accumulatedBlockStatus || {};
     const priorTranscript = session.liveInterview?.transcript || accumulatedTranscript || '';
     const currentActiveSuggestion = activeSuggestion || session.liveInterview?.activeSuggestion || null;
     const currentRole = session.secondInterviewGuide?.forPosition || session.position || 'Barista';
+    const guideQuestions: any[] = Array.isArray(session.secondInterviewGuide?.questions) ? session.secondInterviewGuide.questions : [];
 
     // Construct the prompt for Gemini
     const systemPrompt = `You are an AI assistant for a human interviewer conducting a live bilingual (English/Spanish) job interview.
@@ -3103,14 +3131,18 @@ IMPORTANT RULES:
 5. OUTPUT LANGUAGE — CRITICAL: Write EVERY analysis field — evidence, reasoning, gaps, activeSuggestion.exactQuestion, activeSuggestion.text, suggestions.text, positionSuggestion.reason, and languageNote — in ${langName} ONLY, no matter what language the candidate or interviewer speaks. Even if the entire interview is in Spanish, your analysis MUST be written in ${langName}. The ONLY field that keeps the original spoken language is transcriptSegment (never translate the transcript). Do not mix languages in the analysis fields.
 
 Interview Guide Blocks:
-${JSON.stringify(session.secondInterviewGuide.blocks.map(b => ({
-  id: b.id,
-  title: b.title,
-  goal: b.goal,
-  mustPass: b.mustPass,
-  listenFor: session.secondInterviewGuide?.questions.find(q => q.block === b.title)?.listenFor || [],
-  redFlags: session.secondInterviewGuide?.questions.find(q => q.block === b.title)?.redFlags || []
-})))}
+${JSON.stringify(session.secondInterviewGuide.blocks.map((b: any) => {
+  const blockQs = guideQuestions.filter((q: any) => q.block === b.id || (Array.isArray(b.questionIds) && b.questionIds.includes(q.id)));
+  return {
+    id: b.id,
+    title: b.title,
+    goal: b.goal,
+    mustPass: b.mustPass,
+    questions: blockQs.map((q: any) => q.text),
+    listenFor: blockQs.flatMap((q: any) => Array.isArray(q.listenFor) ? q.listenFor : []),
+    redFlags: blockQs.flatMap((q: any) => Array.isArray(q.redFlags) ? q.redFlags : [])
+  };
+}))}
 
 Accumulated Block Status so far (probeAttempts and settled state):
 ${JSON.stringify(currentBlockStatus)}
@@ -3207,7 +3239,7 @@ Return a strict JSON object with this structure:
             {
               inlineData: {
                 data: audioBuffer.toString("base64"),
-                mimeType: mimeType || "audio/webm"
+                mimeType: cleanMimeType
               }
             }
           ]
@@ -3223,16 +3255,21 @@ Return a strict JSON object with this structure:
       throw new Error("Empty response from Gemini");
     }
 
-    const aiResult = JSON.parse(rawText);
+    const cleanedText = rawText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+    const aiResult = JSON.parse(cleanedText);
+
+    // Re-read latest session state to avoid clobbering concurrent updates (e.g. endedAt from stopRecording)
+    const latestSession = (await getSessionById(id)) || session;
 
     // Merge into session
     const prevLive = {
-      ...session.liveInterview,
-      consentConfirmedAt: session.liveInterview?.consentConfirmedAt || consentConfirmedAt,
-      startedAt: session.liveInterview?.startedAt || new Date().toISOString(),
-      transcript: accumulatedTranscript !== undefined ? accumulatedTranscript : (session.liveInterview?.transcript || ''),
-      blockStatus: accumulatedBlockStatus || session.liveInterview?.blockStatus || {},
-      suggestions: session.liveInterview?.suggestions || []
+      ...latestSession.liveInterview,
+      consentConfirmedAt: latestSession.liveInterview?.consentConfirmedAt || session.liveInterview?.consentConfirmedAt || consentConfirmedAt,
+      startedAt: latestSession.liveInterview?.startedAt || session.liveInterview?.startedAt || new Date().toISOString(),
+      endedAt: latestSession.liveInterview?.endedAt || session.liveInterview?.endedAt,
+      transcript: accumulatedTranscript !== undefined ? accumulatedTranscript : (latestSession.liveInterview?.transcript || session.liveInterview?.transcript || ''),
+      blockStatus: accumulatedBlockStatus || latestSession.liveInterview?.blockStatus || session.liveInterview?.blockStatus || {},
+      suggestions: latestSession.liveInterview?.suggestions || session.liveInterview?.suggestions || []
     };
 
     const newTranscript = (prevLive.transcript ? prevLive.transcript + '\n\n' : '') + (aiResult.transcriptSegment || '');
@@ -3351,12 +3388,12 @@ Return a strict JSON object with this structure:
       updatedAt: new Date().toISOString()
     };
 
-    await upsertSession(session);
+    await upsertSession(latestSession.id ? { ...latestSession, liveInterview: session.liveInterview } : session);
     return res.json({ success: true, liveInterview: session.liveInterview, aiResult });
 
   } catch (error: any) {
     console.error("Error in live interview analysis:", error);
-    res.status(500).json({ success: false, error: error.message || "An error occurred during analysis." });
+    res.status(500).json({ success: false, error: formatGeminiError(error, effectiveLang) });
   }
 });
 
@@ -3366,8 +3403,7 @@ app.delete("/api/admin/sessions/:id/live-interview", async (req, res) => {
   if (!verifyAdminAccess(authHeader, res)) return;
 
   const { id } = req.params;
-  const sessions = await getStoredSessions();
-  const session = sessions.find((s) => s.id === id);
+  const session = await getSessionById(id);
   if (!session) return res.status(404).json({ error: "Session not found" });
 
   session.liveInterview = null;
@@ -3396,17 +3432,7 @@ app.post("/api/admin/sessions/:id/live-interview/probe-questions", liveInterview
   const effectiveLang = uiLanguage || 'en';
   const langName = effectiveLang === 'en' ? 'English' : 'Spanish';
   
-  let session: any = null;
-  if (firestoreClient) {
-    const docSnap = await firestoreClient.collection("interviews").doc(id).get();
-    if (docSnap.exists) {
-      session = docSnap.data();
-    }
-  }
-  if (!session) {
-    const sessions = getLocalSessions();
-    session = sessions.find((s: any) => s.id === id);
-  }
+  const session = await getSessionById(id);
   if (!session) return res.status(404).json({ error: "Session not found" });
 
   const block = session.secondInterviewGuide?.blocks?.find((b: any) => b.id === blockId);
@@ -3443,7 +3469,7 @@ Requirements:
     return res.json({ success: true, questions: Array.isArray(result.questions) ? result.questions : [] });
   } catch (err: any) {
     console.error("Error generating probe questions:", err);
-    return res.status(500).json({ success: false, error: err.message });
+    return res.status(500).json({ success: false, error: formatGeminiError(err, effectiveLang) });
   }
 });
 
@@ -3457,17 +3483,7 @@ app.post("/api/admin/sessions/:id/live-interview/final-evaluation", async (req, 
   const effectiveLang = uiLanguage || 'en';
   const langName = effectiveLang === 'en' ? 'English' : 'Spanish';
 
-  let session: any = null;
-  if (firestoreClient) {
-    const docSnap = await firestoreClient.collection("interviews").doc(id).get();
-    if (docSnap.exists) {
-      session = docSnap.data();
-    }
-  }
-  if (!session) {
-    const sessions = getLocalSessions();
-    session = sessions.find((s: any) => s.id === id);
-  }
+  const session = await getSessionById(id);
   if (!session) return res.status(404).json({ error: "Session not found" });
 
   const guide = session.secondInterviewGuide;
@@ -3521,14 +3537,17 @@ CANDIDATE & ROLE:
 - Position: ${position}
 
 INTERVIEW GUIDE BLOCKS:
-${JSON.stringify((guide.blocks || []).map((b: any) => ({
-  id: b.id,
-  title: b.title,
-  goal: b.goal,
-  mustPass: b.mustPass,
-  listenFor: b.listenFor,
-  redFlags: b.redFlags
-})), null, 2)}
+${JSON.stringify((guide.blocks || []).map((b: any) => {
+  const blockQs = (guide.questions || []).filter((q: any) => q.block === b.id || (Array.isArray(b.questionIds) && b.questionIds.includes(q.id)));
+  return {
+    id: b.id,
+    title: b.title,
+    goal: b.goal,
+    mustPass: b.mustPass,
+    listenFor: blockQs.flatMap((q: any) => Array.isArray(q.listenFor) ? q.listenFor : []),
+    redFlags: blockQs.flatMap((q: any) => Array.isArray(q.redFlags) ? q.redFlags : [])
+  };
+}), null, 2)}
 
 DECISION CRITERIA FROM GUIDE:
 ${JSON.stringify(guide.decision || {}, null, 2)}
@@ -3740,7 +3759,7 @@ Return a strict JSON object with this exact structure:
     console.error("[LiveInterviewFinalEval] Error generating evaluation:", err);
     return res.status(500).json({
       success: false,
-      error: err.message || (effectiveLang === 'en' ? "Failed to generate final evaluation" : "Error al generar la evaluación final")
+      error: formatGeminiError(err, effectiveLang)
     });
   }
 });
@@ -3767,21 +3786,7 @@ app.post("/api/admin/sessions/:id/live-interview/evaluate-for-position", liveInt
   const langName = effectiveLang === 'en' ? 'English' : 'Spanish';
 
   try {
-    let session: any = null;
-    if (firestoreClient) {
-      try {
-        const docSnap = await firestoreClient.collection("interviews").doc(id).get();
-        if (docSnap.exists) {
-          session = docSnap.data();
-        }
-      } catch (fsErr) {
-        handleFirestoreError('Cross-position evaluation Firestore error', fsErr);
-      }
-    }
-    if (!session) {
-      const sessions = getLocalSessions();
-      session = sessions.find((s: any) => s.id === id);
-    }
+    const session = await getSessionById(id);
     if (!session) {
       return res.status(404).json({
         success: false,
@@ -3923,7 +3928,7 @@ Return a strict JSON object with this exact structure:
     console.error("[LiveInterviewCrossEval] Error evaluating for position:", err);
     return res.status(500).json({
       success: false,
-      error: err.message || (effectiveLang === 'en' ? "Failed to evaluate for target position" : "Error al evaluar para la posición objetivo")
+      error: formatGeminiError(err, effectiveLang)
     });
   }
 });

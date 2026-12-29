@@ -585,19 +585,24 @@ export function LiveInterviewPanel({
   const [isRecording, setIsRecording] = useState(false);
   const [isPaused, setIsPaused] = useState(false);
   const [timeElapsed, setTimeElapsed] = useState(0);
+  const [analyzeError, setAnalyzeError] = useState<string | null>(null);
+  const [isAnalyzingChunk, setIsAnalyzingChunk] = useState(false);
   const [probingBlockId, setProbingBlockId] = useState<string | null>(null);
   const [probingLoading, setProbingLoading] = useState(false);
   const [probingQuestions, setProbingQuestions] = useState<any[] | null>(null);
+  const [probingError, setProbingError] = useState<string | null>(null);
   
   const fetchProbeQuestions = async (blockId: string) => {
     if (probingBlockId === blockId) {
       setProbingBlockId(null);
       setProbingQuestions(null);
+      setProbingError(null);
       return;
     }
     setProbingBlockId(blockId);
     setProbingLoading(true);
     setProbingQuestions(null);
+    setProbingError(null);
     try {
       const res = await fetch(`/api/admin/sessions/${session.id}/live-interview/probe-questions`, {
         method: 'POST',
@@ -608,11 +613,14 @@ export function LiveInterviewPanel({
         body: JSON.stringify({ blockId, uiLanguage: lang })
       });
       const data = await res.json();
-      if (data.success && data.questions) {
+      if (res.ok && data.success && Array.isArray(data.questions)) {
         setProbingQuestions(data.questions);
+      } else {
+        setProbingError(data.error || t.liveProbeQuestionsError);
       }
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setProbingError(e?.message || t.liveProbeQuestionsError);
     } finally {
       setProbingLoading(false);
     }
@@ -623,6 +631,7 @@ export function LiveInterviewPanel({
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const cycleTimerRef = useRef<NodeJS.Timeout | null>(null);
   const transcriptScrollRef = useRef<HTMLDivElement>(null);
+  const pendingChunksRef = useRef<Set<Promise<void>>>(new Set());
 
   useEffect(() => {
     return () => {
@@ -640,9 +649,12 @@ export function LiveInterviewPanel({
   const handleConsent = async () => {
     setShowConsentModal(false);
     setHasConsent(true);
+    setAnalyzeError(null);
+    // Start recording immediately on user gesture so microphone access is never blocked
+    await startRecording();
     // Push consent to server
     try {
-      await fetch(`/api/admin/sessions/${session.id}/live-interview/analyze`, {
+      const res = await fetch(`/api/admin/sessions/${session.id}/live-interview/analyze`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -653,35 +665,58 @@ export function LiveInterviewPanel({
           uiLanguage: lang
         })
       });
+      const data = await res.json();
+      if (res.ok && data.success && data.liveInterview && !isResettingRef.current) {
+        updateLocalState(data.liveInterview);
+      } else if (!res.ok || data.error) {
+        setAnalyzeError(data.error || 'Error saving interview consent.');
+      }
       onStateUpdate();
-      startRecording();
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setAnalyzeError(e?.message || 'Network error while initializing live interview.');
     }
   };
 
   const getSupportedMimeType = () => {
-    const types = ['audio/ogg;codecs=opus', 'audio/mp4', 'audio/webm;codecs=opus'];
+    if (typeof MediaRecorder === 'undefined') return '';
+    const types = [
+      'audio/webm;codecs=opus',
+      'audio/webm',
+      'audio/ogg;codecs=opus',
+      'audio/mp4'
+    ];
     for (const t of types) {
-      if (MediaRecorder.isTypeSupported(t)) return t;
+      try {
+        if (MediaRecorder.isTypeSupported(t)) return t;
+      } catch {
+        // Ignore
+      }
     }
     return '';
   };
 
   const startRecorderCycle = () => {
     if (!streamRef.current) return;
-    
-    const mimeType = getSupportedMimeType();
-    if (!mimeType) {
-       alert(t.liveAudioNotSupported);
-       return;
+    if (typeof MediaRecorder === 'undefined') {
+      setAnalyzeError(t.liveAudioNotSupported);
+      return;
     }
 
-    const options = { mimeType };
-    const recorder = new MediaRecorder(streamRef.current, options);
-    
+    const mimeType = getSupportedMimeType();
+    let recorder: MediaRecorder;
+    try {
+      recorder = mimeType
+        ? new MediaRecorder(streamRef.current, { mimeType })
+        : new MediaRecorder(streamRef.current);
+    } catch (err) {
+      console.error('MediaRecorder init failed:', err);
+      setAnalyzeError(t.liveAudioNotSupported);
+      return;
+    }
+
     recorder.ondataavailable = (e) => {
-      if (e.data.size > 0) {
+      if (e.data && e.data.size > 0) {
         analyzeChunk(e.data);
       }
     };
@@ -690,14 +725,15 @@ export function LiveInterviewPanel({
     mediaRecorderRef.current = recorder;
 
     cycleTimerRef.current = setTimeout(() => {
-       if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-           mediaRecorderRef.current.stop(); // Emits ondataavailable with full chunk
-           startRecorderCycle();
-       }
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
+        mediaRecorderRef.current.stop(); // Emits ondataavailable with full chunk
+        startRecorderCycle();
+      }
     }, 12000);
   };
 
   const startRecording = async () => {
+    setAnalyzeError(null);
     try {
       if (!streamRef.current) {
         streamRef.current = await navigator.mediaDevices.getUserMedia({ audio: true });
@@ -714,7 +750,7 @@ export function LiveInterviewPanel({
         }, 1000);
       }
     } catch (err) {
-      alert(t.liveMicError);
+      setAnalyzeError(t.liveMicError);
       console.error(err);
     }
   };
@@ -726,7 +762,6 @@ export function LiveInterviewPanel({
       setIsPaused(true);
     } else if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'paused') {
       mediaRecorderRef.current.resume();
-      // Resume the cycle. We don't know exactly how much time is left, but we can just restart a 25s timer or shorter.
       cycleTimerRef.current = setTimeout(() => {
         if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
           mediaRecorderRef.current.stop();
@@ -743,7 +778,11 @@ export function LiveInterviewPanel({
       cycleTimerRef.current = null;
     }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-      mediaRecorderRef.current.stop();
+      try {
+        mediaRecorderRef.current.stop();
+      } catch (e) {
+        console.warn('Error stopping mediaRecorder:', e);
+      }
     }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach(t => t.stop());
@@ -754,6 +793,12 @@ export function LiveInterviewPanel({
     if (timerRef.current) {
       clearInterval(timerRef.current);
       timerRef.current = null;
+    }
+
+    // Wait briefly so ondataavailable from mediaRecorder.stop() can enqueue its final chunk, then await all in-flight chunks
+    await new Promise(resolve => setTimeout(resolve, 150));
+    if (pendingChunksRef.current.size > 0) {
+      await Promise.allSettled(Array.from(pendingChunksRef.current));
     }
 
     // Final save
@@ -771,45 +816,82 @@ export function LiveInterviewPanel({
         })
       });
       const data = await res.json();
-      if (data.success && data.liveInterview) {
+      if (res.ok && data.success && data.liveInterview) {
         updateLocalState(data.liveInterview);
+      } else if (!res.ok || data.error) {
+        setAnalyzeError(data.error || (lang === 'en' ? 'Error saving final interview state.' : 'Error al guardar el estado final de la entrevista.'));
       }
       onStateUpdate();
-    } catch (e) {
+    } catch (e: any) {
       console.error(e);
+      setAnalyzeError(e?.message || (lang === 'en' ? 'Error saving final interview state.' : 'Error al guardar el estado final de la entrevista.'));
     }
   };
 
-  const analyzeChunk = async (blob: Blob) => {
+  const analyzeChunk = (blob: Blob) => {
     if (isResettingRef.current) return;
-    const reader = new FileReader();
-    reader.readAsDataURL(blob);
-    reader.onloadend = async () => {
-      if (isResettingRef.current) return;
-      const base64data = reader.result as string;
-      try {
-        const res = await fetch(`/api/admin/sessions/${session.id}/live-interview/analyze`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-admin-passcode': adminToken
-          },
-          body: JSON.stringify({
-            audioData: base64data,
-            mimeType: blob.type,
-            activeSuggestion: liveStateRef.current?.activeSuggestion || liveState?.activeSuggestion || null,
-            uiLanguage: lang
-          })
-        });
-        if (isResettingRef.current) return;
-        const data = await res.json();
-        if (data.success && data.liveInterview && !isResettingRef.current) {
-          updateLocalState(data.liveInterview);
+    const chunkPromise = new Promise<void>((resolve) => {
+      const reader = new FileReader();
+      reader.readAsDataURL(blob);
+      reader.onloadend = async () => {
+        if (isResettingRef.current) {
+          resolve();
+          return;
         }
-      } catch (e) {
-        console.error("Failed to analyze chunk", e);
+        const base64data = reader.result as string;
+        try {
+          const res = await fetch(`/api/admin/sessions/${session.id}/live-interview/analyze`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-admin-passcode': adminToken
+            },
+            body: JSON.stringify({
+              audioData: base64data,
+              mimeType: blob.type || 'audio/webm',
+              activeSuggestion: liveStateRef.current?.activeSuggestion || liveState?.activeSuggestion || null,
+              uiLanguage: lang
+            })
+          });
+          if (isResettingRef.current) {
+            resolve();
+            return;
+          }
+          const data = await res.json();
+          if (res.ok && data.success && data.liveInterview && !isResettingRef.current) {
+            updateLocalState(data.liveInterview);
+            setAnalyzeError(null);
+          } else if (!isResettingRef.current) {
+            setAnalyzeError(
+              data.error ||
+              (lang === 'en'
+                ? `Audio analysis failed (HTTP ${res.status}).`
+                : `Falló el análisis del fragmento de audio (HTTP ${res.status}).`)
+            );
+          }
+        } catch (e: any) {
+          console.error("Failed to analyze chunk", e);
+          if (!isResettingRef.current) {
+            setAnalyzeError(
+              e?.message ||
+              (lang === 'en' ? 'Network error while analyzing audio chunk.' : 'Error de red al analizar el fragmento de audio.')
+            );
+          }
+        } finally {
+          resolve();
+        }
+      };
+      reader.onerror = () => resolve();
+    });
+
+    pendingChunksRef.current.add(chunkPromise);
+    setIsAnalyzingChunk(true);
+    chunkPromise.finally(() => {
+      pendingChunksRef.current.delete(chunkPromise);
+      if (pendingChunksRef.current.size === 0) {
+        setIsAnalyzingChunk(false);
       }
-    };
+    });
   };
 
   const formatTime = (secs: number) => {
@@ -857,6 +939,9 @@ export function LiveInterviewPanel({
       }
 
       // 3. Clear all local state
+      pendingChunksRef.current.clear();
+      setIsAnalyzingChunk(false);
+      setAnalyzeError(null);
       setIsRecording(false);
       setIsPaused(false);
       setTimeElapsed(0);
@@ -864,6 +949,7 @@ export function LiveInterviewPanel({
       setShowConsentModal(false);
       setProbingBlockId(null);
       setProbingQuestions(null);
+      setProbingError(null);
       setProbingLoading(false);
       setLiveState(undefined);
       liveStateRef.current = undefined;
@@ -944,6 +1030,12 @@ export function LiveInterviewPanel({
                 <div className="flex items-center gap-2 px-4 py-2 bg-purple-50 rounded-lg border border-purple-100">
                   <div className={`w-2.5 h-2.5 rounded-full ${isPaused ? 'bg-amber-400' : 'bg-red-500 animate-pulse'}`}></div>
                   <span className="font-mono text-sm font-bold text-purple-900">{formatTime(timeElapsed)}</span>
+                  {isAnalyzingChunk && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-bold text-purple-700 bg-purple-100 px-2 py-0.5 rounded-full">
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                      {lang === 'en' ? 'Analyzing...' : 'Analizando...'}
+                    </span>
+                  )}
                 </div>
                 <button 
                   onClick={pauseRecording}
@@ -1093,6 +1185,26 @@ export function LiveInterviewPanel({
         </div>
       </div>
 
+      {analyzeError && (
+        <div className="mb-6 p-4 rounded-2xl bg-rose-50 border-2 border-rose-200 text-rose-900 text-sm flex items-start justify-between gap-3 relative z-10 shadow-xs">
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-rose-950">
+                {lang === 'en' ? 'Live Interview Audio Analysis Error' : 'Error en el análisis de la entrevista en vivo'}
+              </p>
+              <p className="text-xs text-rose-800 mt-0.5 leading-relaxed">{analyzeError}</p>
+            </div>
+          </div>
+          <button
+            onClick={() => setAnalyzeError(null)}
+            className="text-xs font-bold text-rose-700 hover:text-rose-950 px-2.5 py-1 rounded-lg hover:bg-rose-100 transition-colors shrink-0"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {(liveState || isRecording) && (
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 relative z-10">
           
@@ -1211,22 +1323,27 @@ export function LiveInterviewPanel({
                           <div className="flex items-center justify-center p-4">
                             <Loader2 className="w-5 h-5 animate-spin text-indigo-500" />
                           </div>
-                        ) : probingQuestions ? (
+                        ) : probingQuestions && probingQuestions.length > 0 ? (
                           <div className="space-y-3">
                             {probingQuestions.map((q, idx) => {
-                              const primary = lang === 'en' ? (q.en || q.es) : (q.es || q.en);
-                              const secondary = lang === 'en' ? (q.en ? q.es : '') : (q.es ? q.en : '');
+                              const isStr = typeof q === 'string';
+                              const primary = isStr
+                                ? q
+                                : (lang === 'en' ? (q.en || q.es || q.question || q.text) : (q.es || q.en || q.question || q.text));
+                              const secondary = isStr
+                                ? ''
+                                : (lang === 'en' ? (q.en ? q.es : '') : (q.es ? q.en : ''));
                               return (
                                 <div key={idx} className="text-xs">
-                                  <p className="font-bold text-indigo-900">{primary}</p>
+                                  <p className="font-bold text-indigo-900">• {primary}</p>
                                   {secondary && <p className="italic text-indigo-700 mt-0.5">{secondary}</p>}
-                                  {q.rationale && <p className="mt-1 text-indigo-800/80 leading-tight border-l-2 border-indigo-200 pl-2">{q.rationale}</p>}
+                                  {!isStr && q.rationale && <p className="mt-1 text-indigo-800/80 leading-tight border-l-2 border-indigo-200 pl-2">{q.rationale}</p>}
                                 </div>
                               );
                             })}
                           </div>
                         ) : (
-                          <div className="text-xs text-indigo-500">{t.liveProbeQuestionsError}</div>
+                          <div className="text-xs text-rose-600 font-medium">{probingError || t.liveProbeQuestionsError}</div>
                         )}
                       </div>
                     )}
