@@ -2066,18 +2066,22 @@ app.post("/api/admin/sessions/:id/onboarding/remind", adminOnboardingLimiter, as
       const nextReminderCount =
         (typeof preparedOnboarding.reminderCount === "number" ? preparedOnboarding.reminderCount : 0) + 1;
 
-      if (firestoreClient) {
-        await firestoreClient.collection("interviews").doc(id).update({
-          "onboarding.reminderSentAt": reminderSentAt,
-          "onboarding.reminderCount": FieldValue.increment(1),
-        });
-      } else {
-        const freshLocal = await getSessionById(id);
-        if (freshLocal && freshLocal.onboarding) {
-          freshLocal.onboarding.reminderSentAt = reminderSentAt;
-          freshLocal.onboarding.reminderCount = nextReminderCount;
-          await upsertSession(freshLocal);
+      try {
+        if (firestoreClient) {
+          await firestoreClient.collection("interviews").doc(id).update({
+            "onboarding.reminderSentAt": reminderSentAt,
+            "onboarding.reminderCount": FieldValue.increment(1),
+          });
+        } else {
+          const freshLocal = await getSessionById(id);
+          if (freshLocal && freshLocal.onboarding) {
+            freshLocal.onboarding.reminderSentAt = reminderSentAt;
+            freshLocal.onboarding.reminderCount = nextReminderCount;
+            await upsertSession(freshLocal);
+          }
         }
+      } catch (persistErr) {
+        console.error(`[Onboarding] Failed to persist reminder metadata for session ${id}:`, persistErr);
       }
 
       finalOnboarding = {
